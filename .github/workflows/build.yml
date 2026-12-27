@@ -40,19 +40,19 @@ jobs:
             echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
             echo "created=false" >> "$GITHUB_OUTPUT"
           else
-            PRERELEASE_FLAG=""
+            PRERELEASE=false
             if [[ "$TAG" == *-* ]]; then
-              PRERELEASE_FLAG="--prerelease"
+              PRERELEASE=true
             fi
-            gh release create "$TAG" \
-              --repo "$REPO" \
-              --title "Rootloom ${TAG}" \
-              --generate-notes \
-              --draft \
-              $PRERELEASE_FLAG
-            RELEASE_ID=$(gh api --paginate --slurp "repos/${REPO}/releases" | jq -r --arg tag "$TAG" 'add | map(select(.tag_name == $tag))[0].id // empty')
+            RELEASE_ID=$(gh api -X POST "repos/${REPO}/releases" \
+              -f tag_name="$TAG" \
+              -f name="Rootloom ${TAG}" \
+              -F draft=true \
+              -F prerelease="$PRERELEASE" \
+              -F generate_release_notes=true \
+              --jq '.id')
             if [ -z "$RELEASE_ID" ]; then
-              echo "::error::Failed to retrieve release ID for ${TAG}"
+              echo "::error::Failed to create draft release for ${TAG}"
               exit 1
             fi
             echo "Created draft release #${RELEASE_ID} for ${TAG}"
