@@ -1535,6 +1535,320 @@ impl Database {
             conn.query_row("SELECT COUNT(*) FROM _sync_oplog", [], |row| row.get(0))?;
         Ok(count)
     }
+
+    pub fn pending_oplog_count(&self) -> AppResult<usize> {
+        let conn = self.lock_conn()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM _sync_oplog WHERE synced = 0",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn max_oplog_seq(&self) -> AppResult<i64> {
+        let conn = self.lock_conn()?;
+        let seq: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM _sync_oplog",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(seq)
+    }
+
+    pub fn mark_oplog_synced(&self, up_to_seq: i64) -> AppResult<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE _sync_oplog SET synced = 1 WHERE seq <= ?1 AND synced = 0",
+            [up_to_seq],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_vault_state(&self, key: &str) -> AppResult<Option<String>> {
+        let conn = self.lock_conn()?;
+        let val = conn
+            .query_row(
+                "SELECT value FROM vault_state WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_vault_state(&self, key: &str, value: &str) -> AppResult<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO vault_state (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Loads ALL domain records including soft-deleted tombstones for sync merging.
+    pub fn load_all_sync_entities(&self) -> AppResult<FullSyncSnapshot> {
+        let conn = self.lock_conn()?;
+        let meta = load_meta_conn(&conn, &self.device_id)?;
+
+        let p_sql = format!("SELECT {} FROM persons ORDER BY id", PERSON_SELECT_COLS);
+        let mut p_stmt = conn.prepare(&p_sql)?;
+        let persons: Vec<Person> = p_stmt
+            .query_map([], row_to_person)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let f_sql = format!("SELECT {} FROM families ORDER BY id", FAMILY_SELECT_COLS);
+        let mut f_stmt = conn.prepare(&f_sql)?;
+        let families: Vec<Family> = f_stmt
+            .query_map([], row_to_family)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut fc_stmt = conn.prepare(
+            "SELECT family_id, child_id, relation_type, birth_order, updated_at, deleted_at, device_id
+             FROM family_children ORDER BY family_id, child_id",
+        )?;
+        let family_children: Vec<FamilyChild> = fc_stmt
+            .query_map([], row_to_family_child)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut e_stmt = conn.prepare(
+            "SELECT id, person_id, family_id, event_type, title, event_date, place,
+                    description, source_citation, updated_at, deleted_at, device_id
+             FROM events ORDER BY id",
+        )?;
+        let events: Vec<LifeEvent> = e_stmt
+            .query_map([], row_to_event)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut m_stmt = conn.prepare(
+            "SELECT sha256, filename, mime_type, size_bytes, caption,
+                    linked_person_ids, linked_event_ids, updated_at, device_id
+             FROM media_assets ORDER BY sha256",
+        )?;
+        let media_assets: Vec<MediaAsset> = m_stmt
+            .query_map([], row_to_media)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(FullSyncSnapshot {
+            meta,
+            persons,
+            families,
+            family_children,
+            events,
+            media_assets,
+        })
+    }
+
+    pub fn load_sync_base_map(&self) -> AppResult<std::collections::HashMap<String, String>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare("SELECT entity_key, payload_json FROM sync_base_state")?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        let mut map = std::collections::HashMap::new();
+        for item in rows {
+            let (k, v) = item?;
+            map.insert(k, v);
+        }
+        Ok(map)
+    }
+
+    pub fn apply_merged_sync_state(
+        &self,
+        snapshot: &FullSyncSnapshot,
+        base_map: &std::collections::BTreeMap<String, (String, String, i64, Option<i64>)>,
+    ) -> AppResult<()> {
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+
+        // Meta
+        tx.execute(
+            "INSERT INTO genealogy_meta (
+                id, family_name, hall_name, ancestral_home, generation_poem,
+                generation_offset, notes, updated_at, device_id
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                family_name = excluded.family_name,
+                hall_name = excluded.hall_name,
+                ancestral_home = excluded.ancestral_home,
+                generation_poem = excluded.generation_poem,
+                generation_offset = excluded.generation_offset,
+                notes = excluded.notes,
+                updated_at = excluded.updated_at,
+                device_id = excluded.device_id",
+            params![
+                snapshot.meta.family_name,
+                snapshot.meta.hall_name,
+                snapshot.meta.ancestral_home,
+                snapshot.meta.generation_poem,
+                snapshot.meta.generation_offset,
+                snapshot.meta.notes,
+                snapshot.meta.updated_at,
+                snapshot.meta.device_id,
+            ],
+        )?;
+
+        // Disable FK checks transiently while upserting merged entities in arbitrary order
+        tx.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
+
+        for p in &snapshot.persons {
+            tx.execute(
+                "INSERT INTO persons (
+                    id, surname, given_name, courtesy_name, art_name, gender,
+                    generation_num, generation_char, branch_name, birth_date, death_date, is_living,
+                    birth_place, burial_place, avatar_asset_hash, bio_markdown, custom_fields,
+                    updated_at, deleted_at, device_id
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6,
+                    ?7, ?8, ?9, ?10, ?11, ?12,
+                    ?13, ?14, ?15, ?16, ?17,
+                    ?18, ?19, ?20
+                 )
+                 ON CONFLICT(id) DO UPDATE SET
+                    surname = excluded.surname, given_name = excluded.given_name,
+                    courtesy_name = excluded.courtesy_name, art_name = excluded.art_name,
+                    gender = excluded.gender, generation_num = excluded.generation_num,
+                    generation_char = excluded.generation_char, branch_name = excluded.branch_name,
+                    birth_date = excluded.birth_date, death_date = excluded.death_date,
+                    is_living = excluded.is_living, birth_place = excluded.birth_place,
+                    burial_place = excluded.burial_place, avatar_asset_hash = excluded.avatar_asset_hash,
+                    bio_markdown = excluded.bio_markdown, custom_fields = excluded.custom_fields,
+                    updated_at = excluded.updated_at, deleted_at = excluded.deleted_at,
+                    device_id = excluded.device_id",
+                params![
+                    p.id,
+                    p.surname,
+                    p.given_name,
+                    p.courtesy_name,
+                    p.art_name,
+                    p.gender.as_str(),
+                    p.generation_num,
+                    p.generation_char,
+                    p.branch_name,
+                    serialize_opt_date(&p.birth_date)?,
+                    serialize_opt_date(&p.death_date)?,
+                    if p.is_living { 1 } else { 0 },
+                    p.birth_place,
+                    p.burial_place,
+                    p.avatar_asset_hash,
+                    p.bio_markdown,
+                    serde_json::to_string(&p.custom_fields)?,
+                    p.updated_at,
+                    p.deleted_at,
+                    p.device_id,
+                ],
+            )?;
+            sync_person_fts(&tx, p)?;
+        }
+
+        for f in &snapshot.families {
+            tx.execute(
+                "INSERT INTO families (
+                    id, partner1_id, partner2_id, union_type, start_date, end_date,
+                    notes, updated_at, deleted_at, device_id
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(id) DO UPDATE SET
+                    partner1_id = excluded.partner1_id, partner2_id = excluded.partner2_id,
+                    union_type = excluded.union_type, start_date = excluded.start_date,
+                    end_date = excluded.end_date, notes = excluded.notes,
+                    updated_at = excluded.updated_at, deleted_at = excluded.deleted_at,
+                    device_id = excluded.device_id",
+                params![
+                    f.id,
+                    f.partner1_id,
+                    f.partner2_id,
+                    f.union_type.as_str(),
+                    serialize_opt_date(&f.start_date)?,
+                    serialize_opt_date(&f.end_date)?,
+                    f.notes,
+                    f.updated_at,
+                    f.deleted_at,
+                    f.device_id,
+                ],
+            )?;
+        }
+
+        for fc in &snapshot.family_children {
+            upsert_family_child_tx(&tx, fc, false)?;
+        }
+
+        for ev in &snapshot.events {
+            tx.execute(
+                "INSERT INTO events (
+                    id, person_id, family_id, event_type, title, event_date, place,
+                    description, source_citation, updated_at, deleted_at, device_id
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(id) DO UPDATE SET
+                    person_id = excluded.person_id, family_id = excluded.family_id,
+                    event_type = excluded.event_type, title = excluded.title,
+                    event_date = excluded.event_date, place = excluded.place,
+                    description = excluded.description, source_citation = excluded.source_citation,
+                    updated_at = excluded.updated_at, deleted_at = excluded.deleted_at,
+                    device_id = excluded.device_id",
+                params![
+                    ev.id,
+                    ev.person_id,
+                    ev.family_id,
+                    ev.event_type,
+                    ev.title,
+                    serialize_opt_date(&ev.event_date)?,
+                    ev.place,
+                    ev.description,
+                    ev.source_citation,
+                    ev.updated_at,
+                    ev.deleted_at,
+                    ev.device_id,
+                ],
+            )?;
+        }
+
+        for m in &snapshot.media_assets {
+            tx.execute(
+                "INSERT INTO media_assets (
+                    sha256, filename, mime_type, size_bytes, caption,
+                    linked_person_ids, linked_event_ids, updated_at, device_id
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(sha256) DO UPDATE SET
+                    filename = excluded.filename, mime_type = excluded.mime_type,
+                    size_bytes = excluded.size_bytes, caption = excluded.caption,
+                    linked_person_ids = excluded.linked_person_ids,
+                    linked_event_ids = excluded.linked_event_ids,
+                    updated_at = excluded.updated_at, device_id = excluded.device_id",
+                params![
+                    m.sha256,
+                    m.filename,
+                    m.mime_type,
+                    m.size_bytes,
+                    m.caption,
+                    serde_json::to_string(&m.linked_person_ids)?,
+                    serde_json::to_string(&m.linked_event_ids)?,
+                    m.updated_at,
+                    m.device_id,
+                ],
+            )?;
+        }
+
+        // Update sync_base_state snapshot
+        tx.execute("DELETE FROM sync_base_state", [])?;
+        for (entity_key, (entity_type, payload_json, updated_at, deleted_at)) in base_map {
+            tx.execute(
+                "INSERT INTO sync_base_state (entity_key, entity_type, payload_json, updated_at, deleted_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![entity_key, entity_type, payload_json, updated_at, deleted_at],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FullSyncSnapshot {
+    pub meta: GenealogyMeta,
+    pub persons: Vec<Person>,
+    pub families: Vec<Family>,
+    pub family_children: Vec<FamilyChild>,
+    pub events: Vec<LifeEvent>,
+    pub media_assets: Vec<MediaAsset>,
 }
 
 fn extract_snippet(person: &Person, query: &str) -> Option<String> {

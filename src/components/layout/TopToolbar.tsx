@@ -3,10 +3,10 @@ import {
   BookOpen,
   CalendarClock,
   ChevronDown,
+  Cloud,
   Download,
   FilePlus2,
   GitBranch,
-  HardDrive,
   Moon,
   RotateCcw,
   ScrollText,
@@ -32,6 +32,9 @@ export function TopToolbar() {
   const meta = useGenealogyStore((s) => s.graph?.meta ?? null);
   const personCount = useGenealogyStore((s) => s.graph?.persons.length ?? 0);
   const validationReport = useGenealogyStore((s) => s.validationReport);
+  const syncStatus = useGenealogyStore((s) => s.syncStatus);
+  const syncing = useGenealogyStore((s) => s.syncing);
+  const pendingConflicts = useGenealogyStore((s) => s.pendingConflicts);
   const createPerson = useGenealogyStore((s) => s.createPerson);
   const resetWithSample = useGenealogyStore((s) => s.resetWithSample);
 
@@ -44,6 +47,25 @@ export function TopToolbar() {
   const setKinshipModalOpen = useUiStore((s) => s.setKinshipModalOpen);
   const setValidatorModalOpen = useUiStore((s) => s.setValidatorModalOpen);
   const setIoModalOpen = useUiStore((s) => s.setIoModalOpen);
+  const setSyncModalOpen = useUiStore((s) => s.setSyncModalOpen);
+
+  const pendingOps = syncStatus?.pendingOps ?? 0;
+  const syncDotClass =
+    pendingConflicts.length > 0
+      ? "bg-[var(--accent-vermilion)]"
+      : syncing
+        ? "bg-amber-500 animate-pulse"
+        : pendingOps > 0
+          ? "bg-amber-500"
+          : "bg-[var(--accent-indigo)]";
+  const syncLabel =
+    pendingConflicts.length > 0
+      ? `冲突 ${pendingConflicts.length}`
+      : syncing
+        ? "同步中"
+        : pendingOps > 0
+          ? `待同步 ${pendingOps}`
+          : "同步";
 
   const issueBadge =
     (validationReport?.errorCount ?? 0) + (validationReport?.warningCount ?? 0);
@@ -240,14 +262,16 @@ export function TopToolbar() {
           )}
         </button>
 
-        <div
-          className="flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1 text-[11px] text-[var(--ink-secondary)]"
-          title="本地优先 SQLite WAL 模式已就绪（多云同步将在 Milestone 4 启用）"
+        <button
+          type="button"
+          onClick={() => setSyncModalOpen(true)}
+          className="flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1 text-[11px] text-[var(--ink-secondary)] transition hover:border-[var(--accent-indigo)] hover:text-[var(--ink-primary)]"
+          title="打开多云同步配置中心（BYOS）"
         >
-          <span className="h-2 w-2 rounded-full bg-[var(--accent-indigo)]" />
-          <HardDrive className="h-3 w-3" />
-          <span>本地</span>
-        </div>
+          <span className={`h-2 w-2 rounded-full ${syncDotClass}`} />
+          <Cloud className="h-3 w-3" />
+          <span>{syncLabel}</span>
+        </button>
       </div>
     </header>
   );

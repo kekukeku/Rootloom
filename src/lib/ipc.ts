@@ -9,6 +9,14 @@ import type {
 } from "../types/domain";
 import type { GenealogyGraph } from "../types/graph";
 import type {
+  ConflictResolution,
+  GithubDeviceFlowStart,
+  SyncConfig,
+  SyncProviderKind,
+  SyncRunResult,
+  SyncStatusSnapshot,
+} from "../types/sync";
+import type {
   AppErrorPayload,
   BackupSummary,
   CreateBlankGenealogyInput,
@@ -104,4 +112,27 @@ export const ipc = {
     invoke<BackupSummary>("restore_snapshot_zip", { path }),
   writeBinaryFile: (path: string, base64Data: string) =>
     invoke<number>("write_binary_file", { path, base64Data }),
+
+  getSyncStatus: () => invoke<SyncStatusSnapshot>("get_sync_status"),
+  saveSyncConfig: (config: SyncConfig) =>
+    invoke<SyncStatusSnapshot>("save_sync_config", { config }),
+  setSyncSecret: (key: string, value: string) =>
+    invoke<void>("set_sync_secret", { key, value }),
+  clearSyncSecret: (key: string) =>
+    invoke<void>("clear_sync_secret", { key }),
+  testSyncConnection: () => invoke<string>("test_sync_connection"),
+  runSyncNow: (
+    passphrase?: string | null,
+    resolutions?: ConflictResolution[]
+  ) =>
+    invoke<SyncRunResult>("run_sync_now", {
+      passphrase: passphrase ?? null,
+      resolutions: resolutions ?? [],
+    }),
+  startOauthPkce: (provider: SyncProviderKind, clientId: string) =>
+    invoke<string>("start_oauth_pkce", { provider, clientId }),
+  startGithubDeviceFlow: (clientId: string) =>
+    invoke<GithubDeviceFlowStart>("start_github_device_flow", { clientId }),
+  pollGithubDeviceFlow: (clientId: string, deviceCode: string) =>
+    invoke<string>("poll_github_device_flow", { clientId, deviceCode }),
 };

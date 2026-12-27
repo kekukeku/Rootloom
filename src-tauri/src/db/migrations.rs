@@ -129,6 +129,16 @@ CREATE VIRTUAL TABLE IF NOT EXISTS persons_fts USING fts5(
 );
 "#;
 
+const MIGRATION_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS sync_base_state (
+    entity_key TEXT PRIMARY KEY,
+    entity_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted_at INTEGER
+);
+"#;
+
 pub fn run_migrations(conn: &Connection) -> AppResult<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -149,6 +159,17 @@ pub fn run_migrations(conn: &Connection) -> AppResult<()> {
         let now_us = chrono::Utc::now().timestamp_micros();
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+            [now_us],
+        )?;
+        tx.commit()?;
+    }
+
+    if current_version < 2 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_V2)?;
+        let now_us = chrono::Utc::now().timestamp_micros();
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
             [now_us],
         )?;
         tx.commit()?;

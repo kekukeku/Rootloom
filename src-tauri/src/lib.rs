@@ -58,6 +58,15 @@ pub fn run() {
             commands::io::export_snapshot_zip,
             commands::io::restore_snapshot_zip,
             commands::io::write_binary_file,
+            commands::sync::get_sync_status,
+            commands::sync::save_sync_config,
+            commands::sync::set_sync_secret,
+            commands::sync::clear_sync_secret,
+            commands::sync::test_sync_connection,
+            commands::sync::run_sync_now,
+            commands::sync::start_oauth_pkce,
+            commands::sync::start_github_device_flow,
+            commands::sync::poll_github_device_flow,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Rootloom Tauri application");
@@ -711,5 +720,223 @@ mod tests {
             dst_zip.finish().unwrap();
         }
         assert!(db2.restore_snapshot_zip(&tampered_path).is_err());
+    }
+
+    #[test]
+    fn test_e2ee_argon2_aes_gcm_roundtrip_and_tamper() {
+        use crate::sync::crypto::{
+            decrypt_bytes, derive_key_argon2id, encrypt_bytes, generate_salt_b64, E2EE_MAGIC,
+        };
+
+        let salt = generate_salt_b64();
+        let key = derive_key_argon2id("rootloom-strong-pass", &salt).unwrap();
+        let wrong_key = derive_key_argon2id("wrong-pass", &salt).unwrap();
+
+        let plaintext = b"{\"surname\":\"\xe6\x9e\x97\",\"givenName\":\"\xe5\xbe\xb7\xe6\x80\x80\"}";
+        let ciphertext = encrypt_bytes(&key, plaintext).unwrap();
+        assert_eq!(&ciphertext[..E2EE_MAGIC.len()], E2EE_MAGIC);
+        assert_ne!(&ciphertext[..], plaintext);
+
+        let recovered = decrypt_bytes(&key, &ciphertext).unwrap();
+        assert_eq!(recovered, plaintext);
+
+        assert!(decrypt_bytes(&wrong_key, &ciphertext).is_err());
+
+        let mut tampered = ciphertext.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(decrypt_bytes(&key, &tampered).is_err());
+    }
+
+    #[test]
+    fn test_three_way_field_merge_and_conflict_detection() {
+        use crate::sync::merge::merge_json_entity;
+        use crate::sync::types::ConflictResolution;
+        use serde_json::json;
+
+        let base = json!({
+            "id": "p1", "surname": "林", "givenName": "德怀",
+            "courtesyName": "慕溪", "birthPlace": "苏州",
+            "updatedAt": 100, "deviceId": "devA"
+        });
+        // Local changes courtesyName; remote changes birthPlace -> clean merge!
+        let local = json!({
+            "id": "p1", "surname": "林", "givenName": "德怀",
+            "courtesyName": "润甫", "birthPlace": "苏州",
+            "updatedAt": 200, "deviceId": "devA"
+        });
+        let remote = json!({
+            "id": "p1", "surname": "林", "givenName": "德怀",
+            "courtesyName": "慕溪", "birthPlace": "吴县",
+            "updatedAt": 220, "deviceId": "devB"
+        });
+
+        let ok_res = merge_json_entity("person", "p1", "林德怀", Some(&base), &local, &remote, &[]);
+        assert!(ok_res.conflicts.is_empty());
+        assert_eq!(ok_res.merged["courtesyName"], "润甫");
+        assert_eq!(ok_res.merged["birthPlace"], "吴县");
+        assert_eq!(ok_res.merged["updatedAt"], 220);
+
+        // Now both edit courtesyName differently -> conflict emitted!
+        let remote_conflict = json!({
+            "id": "p1", "surname": "林", "givenName": "德怀",
+            "courtesyName": "溪翁", "birthPlace": "吴县",
+            "updatedAt": 250, "deviceId": "devB"
+        });
+        let conflict_res =
+            merge_json_entity("person", "p1", "林德怀", Some(&base), &local, &remote_conflict, &[]);
+        assert_eq!(conflict_res.conflicts.len(), 1);
+        assert_eq!(conflict_res.conflicts[0].field_name, "courtesyName");
+        assert_eq!(conflict_res.conflicts[0].recommended, "remote");
+
+        // Supply explicit user resolution choosing "local"
+        let resolved = merge_json_entity(
+            "person",
+            "p1",
+            "林德怀",
+            Some(&base),
+            &local,
+            &remote_conflict,
+            &[ConflictResolution {
+                entity_type: "person".to_string(),
+                entity_id: "p1".to_string(),
+                field_name: "courtesyName".to_string(),
+                choice: "local".to_string(),
+            }],
+        );
+        assert!(resolved.conflicts.is_empty());
+        assert_eq!(resolved.merged["courtesyName"], "润甫");
+        assert_eq!(resolved.merged["birthPlace"], "吴县");
+    }
+
+    #[tokio::test]
+    async fn test_local_folder_incremental_sync_two_devices_e2ee() {
+        use crate::sync::adapters::local_folder::LocalFolderAdapter;
+        use crate::sync::engine::run_sync_with_adapter;
+        use crate::sync::types::ConflictResolution;
+
+        let shared_dir = TempDir::new().unwrap();
+        let adapter = LocalFolderAdapter::new(shared_dir.path().to_path_buf());
+        let pass = "archival-secret-key-2026";
+
+        // Device A seeds sample family + media asset and syncs UP with E2EE
+        let (_da_dir, db_a) = test_db();
+        db_a.seed_if_empty().unwrap();
+        let photo = b"ancestral-hall-photo-bytes";
+        let asset = db_a
+            .store_media_bytes("hall.png", "image/png", photo, Some("崇本堂".to_string()), vec![], vec![])
+            .unwrap();
+
+        let r1 = run_sync_with_adapter(&db_a, &adapter, true, Some(pass), &[])
+            .await
+            .unwrap();
+        assert_eq!(r1.status, "synced");
+        assert!(shared_dir.path().join("manifest.json").exists());
+        // Never upload raw SQLite database binary
+        assert!(!shared_dir.path().join("rootloom.db").exists());
+        // Verify on-disk entity payload is encrypted (starts with RLENC1)
+        let first_person_id = db_a.load_graph().unwrap().persons[0].id.clone();
+        let raw_person_file =
+            std::fs::read(shared_dir.path().join(format!("data/persons/{}.json", first_person_id)))
+                .unwrap();
+        assert_eq!(&raw_person_file[..6], b"RLENC1");
+
+        // Device B starts empty, syncs DOWN using passphrase -> full family + media recovered
+        let (_db_dir, db_b) = test_db();
+        let r2 = run_sync_with_adapter(&db_b, &adapter, true, Some(pass), &[])
+            .await
+            .unwrap();
+        assert_eq!(r2.status, "synced");
+        assert_eq!(db_b.load_graph().unwrap().persons.len(), 21);
+        assert_eq!(db_b.read_media_bytes(&asset.sha256).unwrap(), photo);
+
+        // Wrong passphrase must fail cleanly
+        let (_dc_dir, db_c) = test_db();
+        assert!(run_sync_with_adapter(&db_c, &adapter, true, Some("wrong"), &[])
+            .await
+            .is_err());
+
+        // Disjoint concurrent edits: A updates art_name, B updates birth_place
+        let target_id = db_a
+            .load_graph()
+            .unwrap()
+            .persons
+            .iter()
+            .find(|p| p.full_name() == "林德怀")
+            .unwrap()
+            .id
+            .clone();
+        db_a.update_person(UpdatePersonInput {
+            id: target_id.clone(),
+            art_name: Some(Some("松涛居士".to_string())),
+            ..Default::default()
+        })
+        .unwrap();
+        db_b.update_person(UpdatePersonInput {
+            id: target_id.clone(),
+            birth_place: Some(Some("苏州木渎镇".to_string())),
+            ..Default::default()
+        })
+        .unwrap();
+
+        run_sync_with_adapter(&db_a, &adapter, true, Some(pass), &[])
+            .await
+            .unwrap();
+        let rb_merge = run_sync_with_adapter(&db_b, &adapter, true, Some(pass), &[])
+            .await
+            .unwrap();
+        assert_eq!(rb_merge.status, "synced");
+        assert!(rb_merge.conflicts.is_empty());
+
+        // Same-field concurrent conflict: A and B both edit courtesy_name
+        db_a.update_person(UpdatePersonInput {
+            id: target_id.clone(),
+            courtesy_name: Some(Some("慕溪A".to_string())),
+            ..Default::default()
+        })
+        .unwrap();
+        db_b.update_person(UpdatePersonInput {
+            id: target_id.clone(),
+            courtesy_name: Some(Some("慕溪B".to_string())),
+            ..Default::default()
+        })
+        .unwrap();
+
+        run_sync_with_adapter(&db_a, &adapter, true, Some(pass), &[])
+            .await
+            .unwrap();
+        let conflict_run = run_sync_with_adapter(&db_b, &adapter, true, Some(pass), &[])
+            .await
+            .unwrap();
+        assert_eq!(conflict_run.status, "conflict");
+        assert_eq!(conflict_run.conflicts.len(), 1);
+        assert_eq!(conflict_run.conflicts[0].field_name, "courtesyName");
+
+        // User chooses remote ("慕溪A") -> converges cleanly
+        let resolved_run = run_sync_with_adapter(
+            &db_b,
+            &adapter,
+            true,
+            Some(pass),
+            &[ConflictResolution {
+                entity_type: "person".to_string(),
+                entity_id: target_id.clone(),
+                field_name: "courtesyName".to_string(),
+                choice: "remote".to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved_run.status, "synced");
+        let final_p = db_b
+            .load_graph()
+            .unwrap()
+            .persons
+            .into_iter()
+            .find(|p| p.id == target_id)
+            .unwrap();
+        assert_eq!(final_p.courtesy_name.as_deref(), Some("慕溪A"));
+        assert_eq!(final_p.art_name.as_deref(), Some("松涛居士"));
+        assert_eq!(final_p.birth_place.as_deref(), Some("苏州木渎镇"));
     }
 }

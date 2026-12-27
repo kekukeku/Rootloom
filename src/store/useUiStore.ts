@@ -18,6 +18,7 @@ interface UiStoreState {
   kinshipModalOpen: boolean;
   validatorModalOpen: boolean;
   ioModalOpen: boolean;
+  syncModalOpen: boolean;
 
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
@@ -35,6 +36,7 @@ interface UiStoreState {
   setKinshipModalOpen: (open: boolean) => void;
   setValidatorModalOpen: (open: boolean) => void;
   setIoModalOpen: (open: boolean) => void;
+  setSyncModalOpen: (open: boolean) => void;
 }
 
 const DEFAULT_FILTERS: FilterState = {
@@ -73,6 +75,7 @@ export const useUiStore = create<UiStoreState>((set) => ({
   kinshipModalOpen: false,
   validatorModalOpen: false,
   ioModalOpen: false,
+  syncModalOpen: false,
 
   setTheme: (theme) => {
     applyTheme(theme);
@@ -100,4 +103,5 @@ export const useUiStore = create<UiStoreState>((set) => ({
   setKinshipModalOpen: (kinshipModalOpen) => set({ kinshipModalOpen }),
   setValidatorModalOpen: (validatorModalOpen) => set({ validatorModalOpen }),
   setIoModalOpen: (ioModalOpen) => set({ ioModalOpen }),
+  setSyncModalOpen: (syncModalOpen) => set({ syncModalOpen }),
 }));

@@ -18,6 +18,11 @@ import type {
   UpdatePersonInput,
   ValidationReport,
 } from "../types/ipc";
+import type {
+  ConflictResolution,
+  SyncConflictItem,
+  SyncStatusSnapshot,
+} from "../types/sync";
 import { formatIpcError, ipc } from "../lib/ipc";
 
 export interface ToastMessage {
@@ -38,6 +43,10 @@ interface GenealogyStoreState {
   pendingCenterId: string | null;
   toast: ToastMessage | null;
   validationReport: ValidationReport | null;
+  syncStatus: SyncStatusSnapshot | null;
+  syncing: boolean;
+  pendingConflicts: SyncConflictItem[];
+  lastSyncPassphrase: string | null;
 
   loadGraph: (preserveFocus?: boolean) => Promise<void>;
   setFocalPerson: (id: string, center?: boolean) => void;
@@ -78,6 +87,12 @@ interface GenealogyStoreState {
   searchPersons: (query: string) => Promise<SearchPersonResult[]>;
   computeKinship: (fromId: string, toId: string) => Promise<KinshipResult | null>;
   runValidation: () => Promise<ValidationReport | null>;
+  refreshSyncStatus: () => Promise<void>;
+  runSync: (
+    passphrase?: string | null,
+    resolutions?: ConflictResolution[]
+  ) => Promise<boolean>;
+  clearPendingConflicts: () => void;
 }
 
 let toastSeq = 0;
@@ -94,6 +109,10 @@ export const useGenealogyStore = create<GenealogyStoreState>((set, get) => ({
   pendingCenterId: null,
   toast: null,
   validationReport: null,
+  syncStatus: null,
+  syncing: false,
+  pendingConflicts: [],
+  lastSyncPassphrase: null,
 
   showToast: (kind, text) => {
     toastSeq += 1;
@@ -132,6 +151,7 @@ export const useGenealogyStore = create<GenealogyStoreState>((set, get) => ({
           : state.pendingFitToken + 1,
       }));
       void get().runValidation();
+      void get().refreshSyncStatus();
     } catch (err) {
       const message = formatIpcError(err);
       set({ loading: false, error: message });
@@ -389,6 +409,40 @@ export const useGenealogyStore = create<GenealogyStoreState>((set, get) => ({
       return null;
     }
   },
+
+  refreshSyncStatus: async () => {
+    try {
+      const syncStatus = await ipc.getSyncStatus();
+      set({ syncStatus });
+    } catch {
+      // Keep UI responsive even if keychain/sync status is unavailable
+    }
+  },
+
+  runSync: async (passphrase, resolutions) => {
+    const activePass =
+      passphrase !== undefined ? passphrase : get().lastSyncPassphrase;
+    set({ syncing: true, lastSyncPassphrase: activePass ?? null });
+    try {
+      const res = await ipc.runSyncNow(activePass, resolutions);
+      if (res.status === "conflict") {
+        set({ syncing: false, pendingConflicts: res.conflicts });
+        get().showToast("info", res.commitSummary);
+        return false;
+      }
+      set({ syncing: false, pendingConflicts: [] });
+      await get().loadGraph(true);
+      await get().refreshSyncStatus();
+      get().showToast("success", res.commitSummary);
+      return true;
+    } catch (err) {
+      set({ syncing: false });
+      get().showToast("error", formatIpcError(err));
+      return false;
+    }
+  },
+
+  clearPendingConflicts: () => set({ pendingConflicts: [] }),
 }));
 
 export function matchesFilter(

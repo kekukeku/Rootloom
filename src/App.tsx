@@ -13,6 +13,8 @@ import { DetailDrawer } from "./components/drawer/DetailDrawer";
 import { KinshipModal } from "./components/tools/KinshipModal";
 import { ValidatorModal } from "./components/tools/ValidatorModal";
 import { ImportExportModal } from "./components/tools/ImportExportModal";
+import { SyncCenterModal } from "./components/tools/SyncCenterModal";
+import { ConflictModal } from "./components/tools/ConflictModal";
 import { Toast } from "./components/common/Toast";
 
 export function App() {
@@ -66,6 +68,8 @@ export function App() {
       <KinshipModal />
       <ValidatorModal />
       <ImportExportModal />
+      <SyncCenterModal />
+      <ConflictModal />
       <Toast />
     </div>
   );

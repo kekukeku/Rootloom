@@ -24,6 +24,14 @@ hex = "0.4"
 thiserror = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 base64 = "0.22"
+async-trait = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
+argon2 = "0.5"
+aes-gcm = "0.10"
+rand = "0.8"
+url = "2"
 
 [dev-dependencies]
 tempfile = "3"
