@@ -15,6 +15,7 @@ erDiagram
     persons {
         TEXT id PK "UUIDv7"
         TEXT surname "姓"
+        TEXT middle_name "中间名"
         TEXT given_name "名"
         TEXT courtesy_name "字"
         TEXT art_name "号"
@@ -28,6 +29,28 @@ erDiagram
         TEXT birth_place "出生地"
         TEXT burial_place "葬地"
         TEXT avatar_asset_hash "SHA-256"
+        TEXT life_photo_hashes "生活照 SHA-256 JSON 数组（最多 5 张）"
+        TEXT foreign_name1 "外文名1"
+        TEXT foreign_name2 "外文名2"
+        TEXT alias "别名"
+        TEXT current_residence "现居地"
+        TEXT occupation "职业"
+        TEXT organization "单位"
+        TEXT job_title "职称"
+        TEXT highest_education "最高学历"
+        TEXT alma_mater "毕业院校"
+        TEXT phone1 "电话1"
+        TEXT phone2 "电话2"
+        TEXT email1 "电子信箱1"
+        TEXT email2 "电子信箱2"
+        TEXT im_account1 "即时通讯账号1"
+        TEXT im_account2 "即时通讯账号2"
+        TEXT im_account3 "即时通讯账号3"
+        TEXT social_url1 "社群网页1"
+        TEXT social_url2 "社群网页2"
+        TEXT blood_type "血型"
+        TEXT religion "宗教信仰"
+        TEXT notes "备注"
         TEXT bio_markdown "传记 Markdown"
         TEXT custom_fields "扩展 JSON"
         INTEGER updated_at "微秒单调 UTC"
@@ -102,11 +125,13 @@ erDiagram
 
 | 表名 | 所属 Migration | 用途 |
 | --- | --- | --- |
-| `schema_migrations` | 内置 | 记录已应用的 Schema 版本（当前为 v2） |
+| `schema_migrations` | 内置 | 记录已应用的 Schema 版本（当前为 v4） |
 | `vault_state` | v1 | 存储 `device_id`、`suggested_focal_id`、`sync_config_json` 等本地元数据 |
 | `_sync_oplog` | v1 | 每次 CRUD 在同一 SQLite 事务内写入变更操作日志（`entity_type`, `entity_id`, `operation`, `changed_fields`, `timestamp_us`, `device_id`, `synced`） |
 | `persons_fts` | v1 | SQLite FTS5 虚拟表（`person_id UNINDEXED`, `search_text`） |
 | `sync_base_state` | v2 | 保存最近一次同步的规范实体 JSON，用于三方字段级合并与冲突检测 |
+
+Migration v4 为 `persons` 新增 `middle_name`（中间名，可空）与 `life_photo_hashes`（生活照内容哈希 JSON 数组，默认 `'[]'`）。
 
 ## SQLite 连接配置
 
@@ -150,8 +175,12 @@ PRAGMA busy_timeout = 5000;
 
 ## FTS5 中文全文检索方案
 
-SQLite FTS5 默认的 `unicode61` 分词器不会切分连续汉字（直接搜索“渊”可能无法命中“陈文渊”）。溯脉在写入事务中调用 `tokenize_for_fts()`，为姓名、字号、字辈、房支、出生地、葬地、日期文本与传记生成 **原始词 + CJK 单字 + CJK 双字** 的空格分隔索引写入 `persons_fts`；查询时自动构造双字/单字短语匹配，并在特殊场景下提供 `LIKE` 回退，确保毫秒级精准命中。软删除人物时会同步从 `persons_fts` 中移除。
+SQLite FTS5 默认的 `unicode61` 分词器不会切分连续汉字（直接搜索“渊”可能无法命中“陈文渊”）。溯脉在写入事务中调用 `tokenize_for_fts()`，为姓名（含中间名）、字号、外文名、别名、字辈、房支、出生地、现居地、葬地、职业与单位、联络方式、日期文本、备注与传记生成 **原始词 + CJK 单字 + CJK 双字** 的空格分隔索引写入 `persons_fts`；查询时自动构造双字/单字短语匹配，并在特殊场景下提供 `LIKE` 回退，确保毫秒级精准命中。软删除人物时会同步从 `persons_fts` 中移除。
 
 ## 媒体附件内容寻址存储
 
-上传或导入的所有媒体文件均计算其 **SHA-256** 哈希，按 `assets/<sha256>.<ext>` 写入本地工作区（相同内容自动去重）。`media_assets` 表记录文件名、MIME、大小、说明及关联的人物/事件 ID 列表。
+上传或导入的所有媒体文件均计算其 **SHA-256** 哈希，按 `assets/<sha256>.<ext>` 写入本地工作区（相同内容自动去重）。`media_assets` 表记录文件名、MIME、大小、说明及关联的人物/事件 ID 列表；同一头像被多个人物引用时，`linked_person_ids` 取并集，移除某个人物的头像不会删除共享媒体资源。
+
+人物头像在前端选择时先经后端校验：文件大小不超过 **2 MB**，并依据魔数仅允许 **PNG / JPEG / WebP / GIF**（拒绝 SVG 及其他格式）。头像上传与人物档案更新在同一 SQLite 事务中原子完成。
+
+每个人物还可保存最多 **5 张生活照**，单张上限 **5 MB**，同样仅允许 PNG / JPEG / WebP / GIF 并拒绝 SVG。生活照哈希保存在 `persons.life_photo_hashes`（去重且保留顺序），添加/移除与人物档案更新在同一 SQLite 事务内原子完成；前端预览通过 `preview_image_file` 校验后生成 Data URL，并对头像（16 MB）与生活照（32 MB）分别使用按字节上限的 LRU 缓存。

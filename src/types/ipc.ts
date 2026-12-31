@@ -16,6 +16,7 @@ export interface AppErrorPayload {
 
 export interface CreatePersonInput {
   surname: string;
+  middleName?: string | null;
   givenName: string;
   courtesyName?: string | null;
   artName?: string | null;
@@ -29,6 +30,28 @@ export interface CreatePersonInput {
   birthPlace?: string | null;
   burialPlace?: string | null;
   avatarAssetHash?: string | null;
+  lifePhotoHashes?: string[];
+  foreignName1?: string | null;
+  foreignName2?: string | null;
+  alias?: string | null;
+  currentResidence?: string | null;
+  occupation?: string | null;
+  organization?: string | null;
+  jobTitle?: string | null;
+  highestEducation?: string | null;
+  almaMater?: string | null;
+  phone1?: string | null;
+  phone2?: string | null;
+  email1?: string | null;
+  email2?: string | null;
+  imAccount1?: string | null;
+  imAccount2?: string | null;
+  imAccount3?: string | null;
+  socialUrl1?: string | null;
+  socialUrl2?: string | null;
+  bloodType?: string | null;
+  religion?: string | null;
+  notes?: string | null;
   bioMarkdown?: string;
   customFields?: Record<string, string | number | boolean | null>;
 }
@@ -36,6 +59,7 @@ export interface CreatePersonInput {
 export interface UpdatePersonInput {
   id: string;
   surname?: string;
+  middleName?: string | null;
   givenName?: string;
   courtesyName?: string | null;
   artName?: string | null;
@@ -49,6 +73,34 @@ export interface UpdatePersonInput {
   birthPlace?: string | null;
   burialPlace?: string | null;
   avatarAssetHash?: string | null;
+  avatarFilePath?: string | null;
+  /** Browser synthetic transport only: in-memory data URL, never a local path. */
+  avatarFileDataUrl?: string | null;
+  lifePhotoHashes?: string[];
+  addedLifePhotoPaths?: string[];
+  /** Browser synthetic transport only: in-memory data URLs, never local paths. */
+  addedLifePhotoDataUrls?: string[];
+  foreignName1?: string | null;
+  foreignName2?: string | null;
+  alias?: string | null;
+  currentResidence?: string | null;
+  occupation?: string | null;
+  organization?: string | null;
+  jobTitle?: string | null;
+  highestEducation?: string | null;
+  almaMater?: string | null;
+  phone1?: string | null;
+  phone2?: string | null;
+  email1?: string | null;
+  email2?: string | null;
+  imAccount1?: string | null;
+  imAccount2?: string | null;
+  imAccount3?: string | null;
+  socialUrl1?: string | null;
+  socialUrl2?: string | null;
+  bloodType?: string | null;
+  religion?: string | null;
+  notes?: string | null;
   bioMarkdown?: string;
   customFields?: Record<string, string | number | boolean | null>;
 }

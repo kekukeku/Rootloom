@@ -5,7 +5,7 @@ import type {
   Gender,
   QuickRelationKind,
 } from "../types/domain";
-import type { GenealogyGraph } from "../types/graph";
+import type { GenealogyGraph, NodePoint } from "../types/graph";
 import type {
   CreateBlankGenealogyInput,
   CreateEventInput,
@@ -23,7 +23,14 @@ import type {
   SyncConflictItem,
   SyncStatusSnapshot,
 } from "../types/sync";
-import { formatIpcError, ipc } from "../lib/ipc";
+import {
+  clearAvatarCache,
+  formatIpcError,
+  ipc,
+  isBrowserMode,
+} from "../lib/ipc";
+import { computeQuickAddSpawnPosition } from "../canvas/layout/dagLayout";
+import { useUiStore } from "./useUiStore";
 
 export interface ToastMessage {
   id: number;
@@ -38,6 +45,7 @@ interface GenealogyStoreState {
   focalPersonId: string | null;
   selectedPersonId: string | null;
   collapsedNodeIds: Set<string>;
+  manualPositionsByView: Record<string, Record<string, NodePoint>>;
   drawerOpen: boolean;
   pendingFitToken: number;
   pendingCenterId: string | null;
@@ -53,6 +61,8 @@ interface GenealogyStoreState {
   selectPerson: (id: string | null, openDrawer?: boolean) => void;
   closeDrawer: () => void;
   toggleCollapse: (id: string) => void;
+  setManualPosition: (viewKey: string, personId: string, pos: NodePoint) => void;
+  clearManualPositions: (viewKey?: string) => void;
   requestFit: () => void;
   requestCenterOn: (id: string) => void;
   clearPendingCenter: () => void;
@@ -96,6 +106,46 @@ interface GenealogyStoreState {
 }
 
 let toastSeq = 0;
+const BROWSER_LAYOUT_KEY = "rootloom-browser-layout-v1";
+
+function loadBrowserManualPositions(): Record<
+  string,
+  Record<string, NodePoint>
+> {
+  if (!isBrowserMode || typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(BROWSER_LAYOUT_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object"
+      ? (parsed as Record<string, Record<string, NodePoint>>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveBrowserManualPositions(
+  positions: Record<string, Record<string, NodePoint>>
+): void {
+  if (!isBrowserMode || typeof window === "undefined") return;
+  try {
+    if (Object.keys(positions).length === 0) {
+      window.localStorage.removeItem(BROWSER_LAYOUT_KEY);
+    } else {
+      window.localStorage.setItem(BROWSER_LAYOUT_KEY, JSON.stringify(positions));
+    }
+  } catch {
+    // Layout persistence is best-effort; dragging still works in memory.
+  }
+}
+
+export function makeViewKey(
+  focalPersonId: string | null,
+  treeMode: string
+): string {
+  return `${focalPersonId ?? "__auto__"}:${treeMode}`;
+}
 
 export const useGenealogyStore = create<GenealogyStoreState>((set, get) => ({
   graph: null,
@@ -104,6 +154,7 @@ export const useGenealogyStore = create<GenealogyStoreState>((set, get) => ({
   focalPersonId: null,
   selectedPersonId: null,
   collapsedNodeIds: new Set<string>(),
+  manualPositionsByView: loadBrowserManualPositions(),
   drawerOpen: false,
   pendingFitToken: 0,
   pendingCenterId: null,
@@ -145,13 +196,18 @@ export const useGenealogyStore = create<GenealogyStoreState>((set, get) => ({
         error: null,
         focalPersonId: nextFocal,
         selectedPersonId: nextSelected,
+        manualPositionsByView: preserveFocus
+          ? state.manualPositionsByView
+          : isBrowserMode
+            ? loadBrowserManualPositions()
+            : {},
         drawerOpen: nextSelected ? state.drawerOpen : false,
         pendingFitToken: preserveFocus
           ? state.pendingFitToken
           : state.pendingFitToken + 1,
       }));
       void get().runValidation();
-      void get().refreshSyncStatus();
+      if (!isBrowserMode) void get().refreshSyncStatus();
     } catch (err) {
       const message = formatIpcError(err);
       set({ loading: false, error: message });
@@ -185,6 +241,35 @@ export const useGenealogyStore = create<GenealogyStoreState>((set, get) => ({
         next.add(id);
       }
       return { collapsedNodeIds: next };
+    });
+  },
+
+  setManualPosition: (viewKey, personId, pos) => {
+    set((state) => {
+      const view = state.manualPositionsByView[viewKey] ?? {};
+      const next = {
+        ...state.manualPositionsByView,
+        [viewKey]: {
+          ...view,
+          [personId]: { x: pos.x, y: pos.y },
+        },
+      };
+      saveBrowserManualPositions(next);
+      return { manualPositionsByView: next };
+    });
+  },
+
+  clearManualPositions: (viewKey) => {
+    set((state) => {
+      if (!viewKey) {
+        saveBrowserManualPositions({});
+        return { manualPositionsByView: {} };
+      }
+      if (!(viewKey in state.manualPositionsByView)) return {};
+      const next = { ...state.manualPositionsByView };
+      delete next[viewKey];
+      saveBrowserManualPositions(next);
+      return { manualPositionsByView: next };
     });
   },
 
@@ -228,7 +313,24 @@ export const useGenealogyStore = create<GenealogyStoreState>((set, get) => ({
       if (!focalPersonId && graph?.suggestedFocalId) {
         set({ focalPersonId: graph.suggestedFocalId });
       }
-      set({ selectedPersonId: null, drawerOpen: false });
+      set((state) => {
+        const next: Record<string, Record<string, NodePoint>> = {};
+        for (const [viewKey, entries] of Object.entries(
+          state.manualPositionsByView
+        )) {
+          const filtered: Record<string, NodePoint> = {};
+          for (const [pid, pos] of Object.entries(entries)) {
+            if (pid !== id) filtered[pid] = pos;
+          }
+          if (Object.keys(filtered).length > 0) next[viewKey] = filtered;
+        }
+        saveBrowserManualPositions(next);
+        return {
+          manualPositionsByView: next,
+          selectedPersonId: null,
+          drawerOpen: false,
+        };
+      });
       get().showToast("info", "人物已移出族谱（软删除墓碑已记录）");
     } catch (err) {
       get().showToast("error", formatIpcError(err));
@@ -251,6 +353,30 @@ export const useGenealogyStore = create<GenealogyStoreState>((set, get) => ({
           next.delete(anchorPersonId);
           return { collapsedNodeIds: next };
         });
+      }
+      const state = get();
+      if (state.graph) {
+        const uiState = useUiStore.getState();
+        const viewKey = makeViewKey(state.focalPersonId, uiState.treeMode);
+        const viewOverrides = state.manualPositionsByView[viewKey] ?? {};
+        const spawnPos = computeQuickAddSpawnPosition({
+          graph: state.graph,
+          layoutOptions: {
+            focalPersonId: state.focalPersonId,
+            treeMode: uiState.treeMode,
+            ancestorDepth: uiState.ancestorDepth,
+            descendantDepth: uiState.descendantDepth,
+            collapsedNodeIds: state.collapsedNodeIds,
+          },
+          manualPositions: viewOverrides,
+          createdPersonId: result.createdPerson.id,
+          anchorPersonId,
+          kind,
+          family: result.family,
+        });
+        if (spawnPos) {
+          get().setManualPosition(viewKey, result.createdPerson.id, spawnPos);
+        }
       }
       set({
         selectedPersonId: result.createdPerson.id,
@@ -349,12 +475,14 @@ export const useGenealogyStore = create<GenealogyStoreState>((set, get) => ({
   resetWithSample: async () => {
     try {
       const graph = await ipc.resetWithSample();
+      clearAvatarCache();
       set((state) => ({
         graph,
         focalPersonId: graph.suggestedFocalId ?? graph.persons[0]?.id ?? null,
         selectedPersonId: null,
         drawerOpen: false,
         collapsedNodeIds: new Set<string>(),
+        manualPositionsByView: {},
         pendingFitToken: state.pendingFitToken + 1,
       }));
       get().showToast("success", "已载入「江南林氏 · 崇本堂」示例族谱");
@@ -366,6 +494,7 @@ export const useGenealogyStore = create<GenealogyStoreState>((set, get) => ({
   createBlankGenealogy: async (input) => {
     try {
       const graph = await ipc.createBlankGenealogy(input);
+      clearAvatarCache();
       const founderId = graph.suggestedFocalId ?? graph.persons[0]?.id ?? null;
       set((state) => ({
         graph,
@@ -373,6 +502,7 @@ export const useGenealogyStore = create<GenealogyStoreState>((set, get) => ({
         selectedPersonId: founderId,
         drawerOpen: founderId !== null,
         collapsedNodeIds: new Set<string>(),
+        manualPositionsByView: {},
         pendingFitToken: state.pendingFitToken + 1,
       }));
       get().showToast("success", `已创建「${input.familyName}」新族谱`);
@@ -411,6 +541,7 @@ export const useGenealogyStore = create<GenealogyStoreState>((set, get) => ({
   },
 
   refreshSyncStatus: async () => {
+    if (isBrowserMode) return;
     try {
       const syncStatus = await ipc.getSyncStatus();
       set({ syncStatus });
@@ -420,6 +551,10 @@ export const useGenealogyStore = create<GenealogyStoreState>((set, get) => ({
   },
 
   runSync: async (passphrase, resolutions) => {
+    if (isBrowserMode) {
+      get().showToast("error", "浏览器示范版未启用任何云同步或桌面钥匙圈功能");
+      return false;
+    }
     const activePass =
       passphrase !== undefined ? passphrase : get().lastSyncPassphrase;
     set({ syncing: true, lastSyncPassphrase: activePass ?? null });

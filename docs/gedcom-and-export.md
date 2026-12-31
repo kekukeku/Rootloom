@@ -6,7 +6,7 @@
 
 ### 支持格式
 - **导出**：标准 **GEDCOM 7.0** 纯文本（`.ged`）与含媒体压缩包（`.gdz`，内含 `gedcom.ged` 与 `assets/<sha256>.<ext>`）。
-- **导入**：同时支持 **GEDCOM 7.0** 与常见 **GEDCOM 5.5.1** 文件（兼容 `CONC`、`CONT`、`@@` 转义、UTF-8 BOM、`ABT`/`CAL`/`EST`/`BEF`/`AFT`/`BET ... AND ...`、`BURI`、`DIV`、`PEDI adopted`、`EVEN`/`OCCU`/`EDUC`/`RESI`/`EMIG`/`IMMI`/`ADOP`/`GRAD`/`CENS`）。
+- **导入**：同时支持 **GEDCOM 7.0** 与常见 **GEDCOM 5.5.1** 文件（兼容 `CONC`、`CONT`、行首 `@` 转义 `@@`、UTF-8 BOM、`ABT`/`CAL`/`EST`/`BEF`/`AFT`/`BET ... AND ...`、`BURI`、`DIV`、`PEDI adopted`、`EVEN`/`OCCU`/`EDUC`/`RESI`/`EMIG`/`IMMI`/`ADOP`/`GRAD`/`CENS`）。按 GEDCOM 7.0 规则仅转义/反转义行首 `@`，电子信箱等地址中的 `@` 保持原样。
 - **导入模式**：可在「互通」弹窗中选择 **替换当前族谱** 或 **合并导入**。
 
 ### `_RL_*` 无损扩展标签（`SCHMA`）
@@ -23,6 +23,7 @@
 | `_RL_NOTES` | `HEAD` | 修谱说明/序言 |
 | `_RL_ID` | `INDI` / `FAM` | 原始 UUIDv7 |
 | `_RL_COURTESY` | `INDI` | 字（同时镜像至 `NAME.NICK`） |
+| `_RL_MIDDLE` | `NAME` | 中间名（同时写入 `1 NAME <名> <中间名> /<姓>/`） |
 | `_RL_ART` | `INDI` | 号 |
 | `_RL_GEN_NUM` / `_RL_GEN_CHAR` | `INDI` | 世代数 / 字辈 |
 | `_RL_BRANCH` | `INDI` | 房支 / 派系 |
@@ -33,9 +34,29 @@
 | `_RL_UNION` / `_RL_END` | `FAM` | 婚姻状态与结束日期 |
 | `_RL_EVENT_TYPE` / `_RL_PERSON_XREF` | `EVEN` | 大事记类型与关联人物引用 |
 | `_RL_SHA256` / `_RL_AVATAR_SHA256` | `OBJE` / `INDI` | 内容寻址媒体哈希 |
+| `_RL_MEDIA_ROLE` / `_RL_MEDIA_ORDER` | `INDI.OBJE` | 媒体用途（`avatar` / `life_photo`）与生活照顺序 |
 | `_RL_CUSTOM` | `INDI` | 人物自定义扩展字段 JSON |
+| `_RL_FOREIGN_NAME1` / `_RL_FOREIGN_NAME2` | `INDI` | 外文名1 / 外文名2 |
+| `_RL_ALIAS` | `INDI` | 别名 |
+| `_RL_RESIDENCE` | `INDI` | 现居地 |
+| `_RL_OCCUPATION` | `INDI` | 职业 |
+| `_RL_ORG` | `INDI` | 单位 |
+| `_RL_JOB_TITLE` | `INDI` | 职称 |
+| `_RL_EDUCATION` | `INDI` | 最高学历 |
+| `_RL_ALMA_MATER` | `INDI` | 毕业院校 |
+| `_RL_PHONE1` / `_RL_PHONE2` | `INDI` | 电话1 / 电话2 |
+| `_RL_EMAIL1` / `_RL_EMAIL2` | `INDI` | 电子信箱1 / 电子信箱2 |
+| `_RL_IM1` / `_RL_IM2` / `_RL_IM3` | `INDI` | 即时通讯账号1 / 2 / 3 |
+| `_RL_SOCIAL_URL1` / `_RL_SOCIAL_URL2` | `INDI` | 社群网页1 / 社群网页2 |
+| `_RL_BLOOD_TYPE` | `INDI` | 血型 |
+| `_RL_RELIGION` | `INDI` | 宗教信仰 |
+| `_RL_PERSON_NOTES` | `INDI` | 备注（支持 `CONT` 多行） |
 
 > 导入 `.gdz` 与 `.rootloom.zip` 时均执行路径安全校验，拒绝包含 `..` 或绝对路径的恶意压缩包条目。
+
+### 标准 `OBJE` 媒体关联
+
+人物头像与生活照通过标准 GEDCOM 7.0 记录关联：`0 @O...@ OBJE` 包含 `1 FILE assets/<sha256>.<ext>`、`2 FORM <mime>` 与可选 `2 TITL`；`INDI` 下以 `1 OBJE @O...@` 引用，并用 `2 _RL_MEDIA_ROLE avatar|life_photo` 与 `2 _RL_MEDIA_ORDER <idx>` 标注用途和顺序。`1 _RL_AVATAR_SHA256` 作为旧版回退保留。导入 `.gdz` 时按规范化相对路径匹配压缩包条目并用真实内容 SHA-256 存储媒体，同时回填 `media_assets.linked_person_ids`；导入纯 `.ged` 时若 `FILE` 匹配 `assets/<64位hex>.<ext>` 也会还原头像与生活照。生活照导入时按顺序去重、最多保留 5 张。
 
 ## 高清图像与 PDF 导出
 

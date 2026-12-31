@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Crosshair, Trash2, Users, X, Calendar, FileText } from "lucide-react";
 
 import { formatLifespan, fullName } from "../../lib/dateFormat";
+import { getAvatarDataUrl } from "../../lib/ipc";
 import { useGenealogyStore } from "../../store/useGenealogyStore";
 import { PersonEditor } from "./PersonEditor";
 import { FamilyRelations } from "./FamilyRelations";
@@ -23,6 +24,28 @@ export function DetailDrawer() {
   const person =
     graph?.persons.find((p) => p.id === selectedPersonId) ?? null;
 
+  const avatarHash = drawerOpen && person ? person.avatarAssetHash : null;
+  const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!avatarHash) {
+      setAvatarUrl(null);
+      return;
+    }
+    setAvatarUrl(null);
+    getAvatarDataUrl(avatarHash)
+      .then((url) => {
+        if (!cancelled) setAvatarUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setAvatarUrl(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [avatarHash]);
+
   if (!drawerOpen || !person || !graph) return null;
 
   const isFocal = focalPersonId === person.id;
@@ -43,7 +66,7 @@ export function DetailDrawer() {
       <div className="flex items-start justify-between border-b border-[var(--border-subtle)] px-5 py-4">
         <div className="flex items-center gap-3 min-w-0">
           <div
-            className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl font-serif-archival text-xl font-bold ${
+            className={`flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-xl font-serif-archival text-xl font-bold ${
               person.isLiving
                 ? person.gender === "F"
                   ? "bg-[var(--accent-vermilion-soft)] text-[var(--accent-vermilion)]"
@@ -51,7 +74,15 @@ export function DetailDrawer() {
                 : "bg-[var(--bg-elevated)] text-[var(--ink-secondary)]"
             }`}
           >
-            {(person.surname || fullName(person)).slice(0, 1)}
+            {avatarHash && avatarUrl ? (
+              <img
+                src={avatarUrl}
+                alt={fullName(person)}
+                className="h-full w-full object-cover"
+              />
+            ) : (
+              (person.surname || fullName(person)).slice(0, 1)
+            )}
           </div>
           <div className="min-w-0">
             <div className="flex items-center gap-2">

@@ -127,7 +127,8 @@ export async function renderSvgToPngBase64(
 ): Promise<string> {
   const maxDim = 8192;
   const maxScale = Math.min(maxDim / width, maxDim / height);
-  const scale = Math.max(1, Math.min(requestedScale, maxScale));
+  const scale =
+    maxScale < 1 ? maxScale : Math.max(1, Math.min(requestedScale, maxScale));
   const outW = Math.round(width * scale);
   const outH = Math.round(height * scale);
 

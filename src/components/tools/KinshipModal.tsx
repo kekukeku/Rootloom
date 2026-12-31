@@ -69,7 +69,7 @@ export function KinshipModal() {
     <Modal
       open={open}
       title="亲属称谓计算器"
-      subtitle="基于 Rust 后端最短路径图搜索（BFS），优先血缘路径并标示过继/收养"
+      subtitle="基于最短路径图搜索（BFS），优先血缘路径并标示过继/收养"
       onClose={() => setOpen(false)}
       maxWidthClass="max-w-xl"
     >

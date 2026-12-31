@@ -1,7 +1,13 @@
+use std::path::Path;
+
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::db::media::{
+    read_avatar_file, read_life_photo_file, store_media_bytes_tx, MAX_LIFE_PHOTOS,
+};
 use crate::db::{build_fts_query, build_person_fts_text, generation_char_for, Database};
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -56,11 +62,12 @@ fn sync_person_fts(conn: &Connection, person: &Person) -> AppResult<()> {
 }
 
 fn row_to_person(row: &Row<'_>) -> rusqlite::Result<Person> {
-    let gender_str: String = row.get(5)?;
-    let birth_raw: Option<String> = row.get(9)?;
-    let death_raw: Option<String> = row.get(10)?;
-    let is_living_int: i64 = row.get(11)?;
-    let custom_raw: String = row.get(16)?;
+    let gender_str: String = row.get("gender")?;
+    let birth_raw: Option<String> = row.get("birth_date")?;
+    let death_raw: Option<String> = row.get("death_date")?;
+    let is_living_int: i64 = row.get("is_living")?;
+    let custom_raw: String = row.get("custom_fields")?;
+    let life_photo_raw: String = row.get("life_photo_hashes")?;
 
     let birth_date = birth_raw
         .as_deref()
@@ -69,28 +76,53 @@ fn row_to_person(row: &Row<'_>) -> rusqlite::Result<Person> {
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok());
     let custom_fields = serde_json::from_str(&custom_raw).unwrap_or_else(|_| json!({}));
+    let life_photo_hashes: Vec<String> =
+        serde_json::from_str(&life_photo_raw).unwrap_or_default();
 
     Ok(Person {
-        id: row.get(0)?,
-        surname: row.get(1)?,
-        given_name: row.get(2)?,
-        courtesy_name: row.get(3)?,
-        art_name: row.get(4)?,
+        id: row.get("id")?,
+        surname: row.get("surname")?,
+        middle_name: row.get("middle_name")?,
+        given_name: row.get("given_name")?,
+        courtesy_name: row.get("courtesy_name")?,
+        art_name: row.get("art_name")?,
         gender: Gender::from_db(&gender_str),
-        generation_num: row.get(6)?,
-        generation_char: row.get(7)?,
-        branch_name: row.get(8)?,
+        generation_num: row.get("generation_num")?,
+        generation_char: row.get("generation_char")?,
+        branch_name: row.get("branch_name")?,
         birth_date,
         death_date,
         is_living: is_living_int != 0,
-        birth_place: row.get(12)?,
-        burial_place: row.get(13)?,
-        avatar_asset_hash: row.get(14)?,
-        bio_markdown: row.get(15)?,
+        birth_place: row.get("birth_place")?,
+        burial_place: row.get("burial_place")?,
+        avatar_asset_hash: row.get("avatar_asset_hash")?,
+        life_photo_hashes,
+        foreign_name1: row.get("foreign_name1")?,
+        foreign_name2: row.get("foreign_name2")?,
+        alias: row.get("alias")?,
+        current_residence: row.get("current_residence")?,
+        occupation: row.get("occupation")?,
+        organization: row.get("organization")?,
+        job_title: row.get("job_title")?,
+        highest_education: row.get("highest_education")?,
+        alma_mater: row.get("alma_mater")?,
+        phone1: row.get("phone1")?,
+        phone2: row.get("phone2")?,
+        email1: row.get("email1")?,
+        email2: row.get("email2")?,
+        im_account1: row.get("im_account1")?,
+        im_account2: row.get("im_account2")?,
+        im_account3: row.get("im_account3")?,
+        social_url1: row.get("social_url1")?,
+        social_url2: row.get("social_url2")?,
+        blood_type: row.get("blood_type")?,
+        religion: row.get("religion")?,
+        notes: row.get("notes")?,
+        bio_markdown: row.get("bio_markdown")?,
         custom_fields,
-        updated_at: row.get(17)?,
-        deleted_at: row.get(18)?,
-        device_id: row.get(19)?,
+        updated_at: row.get("updated_at")?,
+        deleted_at: row.get("deleted_at")?,
+        device_id: row.get("device_id")?,
     })
 }
 
@@ -165,10 +197,26 @@ fn row_to_media(row: &Row<'_>) -> rusqlite::Result<MediaAsset> {
     })
 }
 
-const PERSON_SELECT_COLS: &str = "id, surname, given_name, courtesy_name, art_name, gender,
-    generation_num, generation_char, branch_name, birth_date, death_date, is_living,
-    birth_place, burial_place, avatar_asset_hash, bio_markdown, custom_fields,
-    updated_at, deleted_at, device_id";
+const PERSON_SELECT_COLS: &str = "id, surname, middle_name, given_name, courtesy_name, art_name, gender, generation_num, generation_char, branch_name, birth_date, death_date, is_living, birth_place, burial_place, avatar_asset_hash, life_photo_hashes, foreign_name1, foreign_name2, alias, current_residence, occupation, organization, job_title, highest_education, alma_mater, phone1, phone2, email1, email2, im_account1, im_account2, im_account3, social_url1, social_url2, blood_type, religion, notes, bio_markdown, custom_fields, updated_at, deleted_at, device_id";
+
+fn normalize_life_photo_hashes(hashes: Vec<String>) -> AppResult<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for hash in hashes {
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(AppError::Validation("无效的 SHA-256 哈希".to_string()));
+        }
+        if !out.contains(&hash) {
+            out.push(hash);
+        }
+    }
+    Ok(out)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
 
 const FAMILY_SELECT_COLS: &str = "id, partner1_id, partner2_id, union_type, start_date, end_date,
     notes, updated_at, deleted_at, device_id";
@@ -180,19 +228,14 @@ pub(crate) fn insert_person_tx(
 ) -> AppResult<()> {
     conn.execute(
         "INSERT INTO persons (
-            id, surname, given_name, courtesy_name, art_name, gender,
-            generation_num, generation_char, branch_name, birth_date, death_date, is_living,
-            birth_place, burial_place, avatar_asset_hash, bio_markdown, custom_fields,
-            updated_at, deleted_at, device_id
+            id, surname, middle_name, given_name, courtesy_name, art_name, gender, generation_num, generation_char, branch_name, birth_date, death_date, is_living, birth_place, burial_place, avatar_asset_hash, life_photo_hashes, foreign_name1, foreign_name2, alias, current_residence, occupation, organization, job_title, highest_education, alma_mater, phone1, phone2, email1, email2, im_account1, im_account2, im_account3, social_url1, social_url2, blood_type, religion, notes, bio_markdown, custom_fields, updated_at, deleted_at, device_id
          ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6,
-            ?7, ?8, ?9, ?10, ?11, ?12,
-            ?13, ?14, ?15, ?16, ?17,
-            ?18, ?19, ?20
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
          )",
         params![
             person.id,
             person.surname,
+            person.middle_name,
             person.given_name,
             person.courtesy_name,
             person.art_name,
@@ -206,6 +249,28 @@ pub(crate) fn insert_person_tx(
             person.birth_place,
             person.burial_place,
             person.avatar_asset_hash,
+            serde_json::to_string(&person.life_photo_hashes)?,
+            person.foreign_name1,
+            person.foreign_name2,
+            person.alias,
+            person.current_residence,
+            person.occupation,
+            person.organization,
+            person.job_title,
+            person.highest_education,
+            person.alma_mater,
+            person.phone1,
+            person.phone2,
+            person.email1,
+            person.email2,
+            person.im_account1,
+            person.im_account2,
+            person.im_account3,
+            person.social_url1,
+            person.social_url2,
+            person.blood_type,
+            person.religion,
+            person.notes,
             person.bio_markdown,
             serde_json::to_string(&person.custom_fields)?,
             person.updated_at,
@@ -559,6 +624,12 @@ impl Database {
     }
 
     pub fn create_person(&self, input: CreatePersonInput) -> AppResult<Person> {
+        let life_photo_hashes = normalize_life_photo_hashes(input.life_photo_hashes)?;
+        if life_photo_hashes.len() > MAX_LIFE_PHOTOS {
+            return Err(AppError::Validation(
+                "每位人物最多可保存 5 张生活照".to_string(),
+            ));
+        }
         let ts = self.next_timestamp_us();
         let conn = self.lock_conn()?;
         let tx = conn.unchecked_transaction()?;
@@ -573,6 +644,7 @@ impl Database {
         let person = Person {
             id: Uuid::now_v7().to_string(),
             surname: input.surname.trim().to_string(),
+            middle_name: input.middle_name,
             given_name: input.given_name.trim().to_string(),
             courtesy_name: input.courtesy_name,
             art_name: input.art_name,
@@ -586,6 +658,28 @@ impl Database {
             birth_place: input.birth_place,
             burial_place: input.burial_place,
             avatar_asset_hash: input.avatar_asset_hash,
+            life_photo_hashes,
+            foreign_name1: input.foreign_name1,
+            foreign_name2: input.foreign_name2,
+            alias: input.alias,
+            current_residence: input.current_residence,
+            occupation: input.occupation,
+            organization: input.organization,
+            job_title: input.job_title,
+            highest_education: input.highest_education,
+            alma_mater: input.alma_mater,
+            phone1: input.phone1,
+            phone2: input.phone2,
+            email1: input.email1,
+            email2: input.email2,
+            im_account1: input.im_account1,
+            im_account2: input.im_account2,
+            im_account3: input.im_account3,
+            social_url1: input.social_url1,
+            social_url2: input.social_url2,
+            blood_type: input.blood_type,
+            religion: input.religion,
+            notes: input.notes,
             bio_markdown: input.bio_markdown,
             custom_fields: input.custom_fields.unwrap_or_else(|| json!({})),
             updated_at: ts,
@@ -599,15 +693,50 @@ impl Database {
     }
 
     pub fn update_person(&self, input: UpdatePersonInput) -> AppResult<Person> {
+        let pending_avatar = match input.avatar_file_path.as_deref() {
+            Some(path_str) => Some(read_avatar_file(Path::new(path_str))?),
+            None => None,
+        };
+        let mut pending_photos: Vec<(Vec<u8>, String, String)> = Vec::new();
+        if let Some(paths) = input.added_life_photo_paths.as_deref() {
+            for path_str in paths {
+                pending_photos.push(read_life_photo_file(Path::new(path_str))?);
+            }
+        }
+        let pending_photo_hashes: Vec<String> = pending_photos
+            .iter()
+            .map(|(bytes, _, _)| sha256_hex(bytes))
+            .collect();
+        let has_pending_photos = !pending_photos.is_empty();
+        let life_hashes_provided = input.life_photo_hashes.is_some();
         let ts = self.next_timestamp_us();
         let conn = self.lock_conn()?;
         let tx = conn.unchecked_transaction()?;
         let mut person = load_person_conn(&tx, &input.id)?;
         let mut changed: Vec<&str> = Vec::new();
 
+        let mut final_life_hashes = match input.life_photo_hashes {
+            Some(hashes) => normalize_life_photo_hashes(hashes)?,
+            None => person.life_photo_hashes.clone(),
+        };
+        for hash in &pending_photo_hashes {
+            if !final_life_hashes.contains(hash) {
+                final_life_hashes.push(hash.clone());
+            }
+        }
+        if final_life_hashes.len() > MAX_LIFE_PHOTOS {
+            return Err(AppError::Validation(
+                "每位人物最多可保存 5 张生活照".to_string(),
+            ));
+        }
+
         if let Some(v) = input.surname {
             person.surname = v.trim().to_string();
             changed.push("surname");
+        }
+        if let Some(v) = input.middle_name {
+            person.middle_name = v;
+            changed.push("middleName");
         }
         if let Some(v) = input.given_name {
             person.given_name = v.trim().to_string();
@@ -661,6 +790,126 @@ impl Database {
             person.avatar_asset_hash = v;
             changed.push("avatarAssetHash");
         }
+        if let Some((bytes, filename, mime_type)) = pending_avatar {
+            let asset = store_media_bytes_tx(
+                &tx,
+                &self.assets_dir(),
+                &self.device_id,
+                ts,
+                &filename,
+                &mime_type,
+                &bytes,
+                None,
+                vec![person.id.clone()],
+                vec![],
+            )?;
+            person.avatar_asset_hash = Some(asset.sha256);
+            changed.push("avatarAssetHash");
+        }
+        if let Some(v) = input.foreign_name1 {
+            person.foreign_name1 = v;
+            changed.push("foreignName1");
+        }
+        if let Some(v) = input.foreign_name2 {
+            person.foreign_name2 = v;
+            changed.push("foreignName2");
+        }
+        if let Some(v) = input.alias {
+            person.alias = v;
+            changed.push("alias");
+        }
+        if let Some(v) = input.current_residence {
+            person.current_residence = v;
+            changed.push("currentResidence");
+        }
+        if let Some(v) = input.occupation {
+            person.occupation = v;
+            changed.push("occupation");
+        }
+        if let Some(v) = input.organization {
+            person.organization = v;
+            changed.push("organization");
+        }
+        if let Some(v) = input.job_title {
+            person.job_title = v;
+            changed.push("jobTitle");
+        }
+        if let Some(v) = input.highest_education {
+            person.highest_education = v;
+            changed.push("highestEducation");
+        }
+        if let Some(v) = input.alma_mater {
+            person.alma_mater = v;
+            changed.push("almaMater");
+        }
+        if let Some(v) = input.phone1 {
+            person.phone1 = v;
+            changed.push("phone1");
+        }
+        if let Some(v) = input.phone2 {
+            person.phone2 = v;
+            changed.push("phone2");
+        }
+        if let Some(v) = input.email1 {
+            person.email1 = v;
+            changed.push("email1");
+        }
+        if let Some(v) = input.email2 {
+            person.email2 = v;
+            changed.push("email2");
+        }
+        if let Some(v) = input.im_account1 {
+            person.im_account1 = v;
+            changed.push("imAccount1");
+        }
+        if let Some(v) = input.im_account2 {
+            person.im_account2 = v;
+            changed.push("imAccount2");
+        }
+        if let Some(v) = input.im_account3 {
+            person.im_account3 = v;
+            changed.push("imAccount3");
+        }
+        if let Some(v) = input.social_url1 {
+            person.social_url1 = v;
+            changed.push("socialUrl1");
+        }
+        if let Some(v) = input.social_url2 {
+            person.social_url2 = v;
+            changed.push("socialUrl2");
+        }
+        if let Some(v) = input.blood_type {
+            person.blood_type = v;
+            changed.push("bloodType");
+        }
+        if let Some(v) = input.religion {
+            person.religion = v;
+            changed.push("religion");
+        }
+        if let Some(v) = input.notes {
+            person.notes = v;
+            changed.push("notes");
+        }
+        if has_pending_photos {
+            for (bytes, filename, mime_type) in pending_photos {
+                store_media_bytes_tx(
+                    &tx,
+                    &self.assets_dir(),
+                    &self.device_id,
+                    ts,
+                    &filename,
+                    &mime_type,
+                    &bytes,
+                    None,
+                    vec![person.id.clone()],
+                    vec![],
+                )?;
+            }
+        }
+        if life_hashes_provided || has_pending_photos {
+            person.life_photo_hashes = final_life_hashes;
+            changed.push("lifePhotoHashes");
+        }
         if let Some(v) = input.bio_markdown {
             person.bio_markdown = v;
             changed.push("bioMarkdown");
@@ -675,14 +924,11 @@ impl Database {
 
         tx.execute(
             "UPDATE persons SET
-                surname = ?1, given_name = ?2, courtesy_name = ?3, art_name = ?4,
-                gender = ?5, generation_num = ?6, generation_char = ?7, branch_name = ?8,
-                birth_date = ?9, death_date = ?10, is_living = ?11, birth_place = ?12,
-                burial_place = ?13, avatar_asset_hash = ?14, bio_markdown = ?15,
-                custom_fields = ?16, updated_at = ?17, device_id = ?18
-             WHERE id = ?19",
+                surname = ?, middle_name = ?, given_name = ?, courtesy_name = ?, art_name = ?, gender = ?, generation_num = ?, generation_char = ?, branch_name = ?, birth_date = ?, death_date = ?, is_living = ?, birth_place = ?, burial_place = ?, avatar_asset_hash = ?, life_photo_hashes = ?, foreign_name1 = ?, foreign_name2 = ?, alias = ?, current_residence = ?, occupation = ?, organization = ?, job_title = ?, highest_education = ?, alma_mater = ?, phone1 = ?, phone2 = ?, email1 = ?, email2 = ?, im_account1 = ?, im_account2 = ?, im_account3 = ?, social_url1 = ?, social_url2 = ?, blood_type = ?, religion = ?, notes = ?, bio_markdown = ?, custom_fields = ?, updated_at = ?, deleted_at = ?, device_id = ?
+             WHERE id = ?",
             params![
                 person.surname,
+                person.middle_name,
                 person.given_name,
                 person.courtesy_name,
                 person.art_name,
@@ -696,9 +942,32 @@ impl Database {
                 person.birth_place,
                 person.burial_place,
                 person.avatar_asset_hash,
+                serde_json::to_string(&person.life_photo_hashes)?,
+                person.foreign_name1,
+                person.foreign_name2,
+                person.alias,
+                person.current_residence,
+                person.occupation,
+                person.organization,
+                person.job_title,
+                person.highest_education,
+                person.alma_mater,
+                person.phone1,
+                person.phone2,
+                person.email1,
+                person.email2,
+                person.im_account1,
+                person.im_account2,
+                person.im_account3,
+                person.social_url1,
+                person.social_url2,
+                person.blood_type,
+                person.religion,
+                person.notes,
                 person.bio_markdown,
                 serde_json::to_string(&person.custom_fields)?,
                 person.updated_at,
+                person.deleted_at,
                 person.device_id,
                 person.id,
             ],
@@ -941,6 +1210,7 @@ impl Database {
                     } else {
                         p.surname.trim().to_string()
                     },
+                    middle_name: p.middle_name,
                     given_name: if p.given_name.trim().is_empty() {
                         default_given
                     } else {
@@ -962,6 +1232,28 @@ impl Database {
                     birth_place: p.birth_place,
                     burial_place: p.burial_place,
                     avatar_asset_hash: p.avatar_asset_hash,
+                    life_photo_hashes: p.life_photo_hashes,
+                    foreign_name1: p.foreign_name1,
+                    foreign_name2: p.foreign_name2,
+                    alias: p.alias,
+                    current_residence: p.current_residence,
+                    occupation: p.occupation,
+                    organization: p.organization,
+                    job_title: p.job_title,
+                    highest_education: p.highest_education,
+                    alma_mater: p.alma_mater,
+                    phone1: p.phone1,
+                    phone2: p.phone2,
+                    email1: p.email1,
+                    email2: p.email2,
+                    im_account1: p.im_account1,
+                    im_account2: p.im_account2,
+                    im_account3: p.im_account3,
+                    social_url1: p.social_url1,
+                    social_url2: p.social_url2,
+                    blood_type: p.blood_type,
+                    religion: p.religion,
+                    notes: p.notes,
                     bio_markdown: p.bio_markdown,
                     custom_fields: p.custom_fields.unwrap_or_else(|| json!({})),
                     updated_at: ts,
@@ -971,6 +1263,7 @@ impl Database {
                 None => Person {
                     id: Uuid::now_v7().to_string(),
                     surname: default_surname,
+                    middle_name: None,
                     given_name: default_given,
                     courtesy_name: None,
                     art_name: None,
@@ -984,6 +1277,28 @@ impl Database {
                     birth_place: None,
                     burial_place: None,
                     avatar_asset_hash: None,
+                    life_photo_hashes: Vec::new(),
+                    foreign_name1: None,
+                    foreign_name2: None,
+                    alias: None,
+                    current_residence: None,
+                    occupation: None,
+                    organization: None,
+                    job_title: None,
+                    highest_education: None,
+                    alma_mater: None,
+                    phone1: None,
+                    phone2: None,
+                    email1: None,
+                    email2: None,
+                    im_account1: None,
+                    im_account2: None,
+                    im_account3: None,
+                    social_url1: None,
+                    social_url2: None,
+                    blood_type: None,
+                    religion: None,
+                    notes: None,
                     bio_markdown: String::new(),
                     custom_fields: json!({}),
                     updated_at: ts,
@@ -1506,12 +1821,35 @@ impl Database {
             let pattern = format!("%{}%", trimmed);
             let sql = format!(
                 "SELECT {} FROM persons WHERE deleted_at IS NULL AND (
-                    (surname || given_name) LIKE ?1
+                    (surname || COALESCE(middle_name, '') || given_name) LIKE ?1
+                    OR COALESCE(middle_name, '') LIKE ?1
                     OR COALESCE(courtesy_name, '') LIKE ?1
                     OR COALESCE(art_name, '') LIKE ?1
                     OR COALESCE(generation_char, '') LIKE ?1
                     OR COALESCE(branch_name, '') LIKE ?1
                     OR COALESCE(birth_place, '') LIKE ?1
+                    OR COALESCE(burial_place, '') LIKE ?1
+                    OR COALESCE(foreign_name1, '') LIKE ?1
+                    OR COALESCE(foreign_name2, '') LIKE ?1
+                    OR COALESCE(alias, '') LIKE ?1
+                    OR COALESCE(current_residence, '') LIKE ?1
+                    OR COALESCE(occupation, '') LIKE ?1
+                    OR COALESCE(organization, '') LIKE ?1
+                    OR COALESCE(job_title, '') LIKE ?1
+                    OR COALESCE(highest_education, '') LIKE ?1
+                    OR COALESCE(alma_mater, '') LIKE ?1
+                    OR COALESCE(phone1, '') LIKE ?1
+                    OR COALESCE(phone2, '') LIKE ?1
+                    OR COALESCE(email1, '') LIKE ?1
+                    OR COALESCE(email2, '') LIKE ?1
+                    OR COALESCE(im_account1, '') LIKE ?1
+                    OR COALESCE(im_account2, '') LIKE ?1
+                    OR COALESCE(im_account3, '') LIKE ?1
+                    OR COALESCE(social_url1, '') LIKE ?1
+                    OR COALESCE(social_url2, '') LIKE ?1
+                    OR COALESCE(blood_type, '') LIKE ?1
+                    OR COALESCE(religion, '') LIKE ?1
+                    OR COALESCE(notes, '') LIKE ?1
                     OR bio_markdown LIKE ?1
                  ) LIMIT ?2",
                 PERSON_SELECT_COLS
@@ -1692,30 +2030,16 @@ impl Database {
         for p in &snapshot.persons {
             tx.execute(
                 "INSERT INTO persons (
-                    id, surname, given_name, courtesy_name, art_name, gender,
-                    generation_num, generation_char, branch_name, birth_date, death_date, is_living,
-                    birth_place, burial_place, avatar_asset_hash, bio_markdown, custom_fields,
-                    updated_at, deleted_at, device_id
+                    id, surname, middle_name, given_name, courtesy_name, art_name, gender, generation_num, generation_char, branch_name, birth_date, death_date, is_living, birth_place, burial_place, avatar_asset_hash, life_photo_hashes, foreign_name1, foreign_name2, alias, current_residence, occupation, organization, job_title, highest_education, alma_mater, phone1, phone2, email1, email2, im_account1, im_account2, im_account3, social_url1, social_url2, blood_type, religion, notes, bio_markdown, custom_fields, updated_at, deleted_at, device_id
                  ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6,
-                    ?7, ?8, ?9, ?10, ?11, ?12,
-                    ?13, ?14, ?15, ?16, ?17,
-                    ?18, ?19, ?20
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                  )
                  ON CONFLICT(id) DO UPDATE SET
-                    surname = excluded.surname, given_name = excluded.given_name,
-                    courtesy_name = excluded.courtesy_name, art_name = excluded.art_name,
-                    gender = excluded.gender, generation_num = excluded.generation_num,
-                    generation_char = excluded.generation_char, branch_name = excluded.branch_name,
-                    birth_date = excluded.birth_date, death_date = excluded.death_date,
-                    is_living = excluded.is_living, birth_place = excluded.birth_place,
-                    burial_place = excluded.burial_place, avatar_asset_hash = excluded.avatar_asset_hash,
-                    bio_markdown = excluded.bio_markdown, custom_fields = excluded.custom_fields,
-                    updated_at = excluded.updated_at, deleted_at = excluded.deleted_at,
-                    device_id = excluded.device_id",
+                    surname = excluded.surname, middle_name = excluded.middle_name, given_name = excluded.given_name, courtesy_name = excluded.courtesy_name, art_name = excluded.art_name, gender = excluded.gender, generation_num = excluded.generation_num, generation_char = excluded.generation_char, branch_name = excluded.branch_name, birth_date = excluded.birth_date, death_date = excluded.death_date, is_living = excluded.is_living, birth_place = excluded.birth_place, burial_place = excluded.burial_place, avatar_asset_hash = excluded.avatar_asset_hash, life_photo_hashes = excluded.life_photo_hashes, foreign_name1 = excluded.foreign_name1, foreign_name2 = excluded.foreign_name2, alias = excluded.alias, current_residence = excluded.current_residence, occupation = excluded.occupation, organization = excluded.organization, job_title = excluded.job_title, highest_education = excluded.highest_education, alma_mater = excluded.alma_mater, phone1 = excluded.phone1, phone2 = excluded.phone2, email1 = excluded.email1, email2 = excluded.email2, im_account1 = excluded.im_account1, im_account2 = excluded.im_account2, im_account3 = excluded.im_account3, social_url1 = excluded.social_url1, social_url2 = excluded.social_url2, blood_type = excluded.blood_type, religion = excluded.religion, notes = excluded.notes, bio_markdown = excluded.bio_markdown, custom_fields = excluded.custom_fields, updated_at = excluded.updated_at, deleted_at = excluded.deleted_at, device_id = excluded.device_id",
                 params![
                     p.id,
                     p.surname,
+                    p.middle_name,
                     p.given_name,
                     p.courtesy_name,
                     p.art_name,
@@ -1729,6 +2053,28 @@ impl Database {
                     p.birth_place,
                     p.burial_place,
                     p.avatar_asset_hash,
+                    serde_json::to_string(&p.life_photo_hashes)?,
+                    p.foreign_name1,
+                    p.foreign_name2,
+                    p.alias,
+                    p.current_residence,
+                    p.occupation,
+                    p.organization,
+                    p.job_title,
+                    p.highest_education,
+                    p.alma_mater,
+                    p.phone1,
+                    p.phone2,
+                    p.email1,
+                    p.email2,
+                    p.im_account1,
+                    p.im_account2,
+                    p.im_account3,
+                    p.social_url1,
+                    p.social_url2,
+                    p.blood_type,
+                    p.religion,
+                    p.notes,
                     p.bio_markdown,
                     serde_json::to_string(&p.custom_fields)?,
                     p.updated_at,
@@ -1852,6 +2198,11 @@ pub struct FullSyncSnapshot {
 }
 
 fn extract_snippet(person: &Person, query: &str) -> Option<String> {
+    if let Some(ref m) = person.middle_name {
+        if m.contains(query) {
+            return Some(format!("中间名 {}", m));
+        }
+    }
     if let Some(ref c) = person.courtesy_name {
         if c.contains(query) {
             return Some(format!("字 {}", c));
@@ -1870,6 +2221,111 @@ fn extract_snippet(person: &Person, query: &str) -> Option<String> {
     if let Some(ref p) = person.birth_place {
         if p.contains(query) {
             return Some(p.clone());
+        }
+    }
+    if let Some(ref v) = person.foreign_name1 {
+        if v.contains(query) {
+            return Some(format!("外文名1 {}", v));
+        }
+    }
+    if let Some(ref v) = person.foreign_name2 {
+        if v.contains(query) {
+            return Some(format!("外文名2 {}", v));
+        }
+    }
+    if let Some(ref v) = person.alias {
+        if v.contains(query) {
+            return Some(format!("别名 {}", v));
+        }
+    }
+    if let Some(ref v) = person.current_residence {
+        if v.contains(query) {
+            return Some(format!("现居地 {}", v));
+        }
+    }
+    if let Some(ref v) = person.occupation {
+        if v.contains(query) {
+            return Some(format!("职业 {}", v));
+        }
+    }
+    if let Some(ref v) = person.organization {
+        if v.contains(query) {
+            return Some(format!("单位 {}", v));
+        }
+    }
+    if let Some(ref v) = person.job_title {
+        if v.contains(query) {
+            return Some(format!("职称 {}", v));
+        }
+    }
+    if let Some(ref v) = person.highest_education {
+        if v.contains(query) {
+            return Some(format!("最高学历 {}", v));
+        }
+    }
+    if let Some(ref v) = person.alma_mater {
+        if v.contains(query) {
+            return Some(format!("毕业院校 {}", v));
+        }
+    }
+    if let Some(ref v) = person.phone1 {
+        if v.contains(query) {
+            return Some(format!("电话1 {}", v));
+        }
+    }
+    if let Some(ref v) = person.phone2 {
+        if v.contains(query) {
+            return Some(format!("电话2 {}", v));
+        }
+    }
+    if let Some(ref v) = person.email1 {
+        if v.contains(query) {
+            return Some(format!("电子信箱1 {}", v));
+        }
+    }
+    if let Some(ref v) = person.email2 {
+        if v.contains(query) {
+            return Some(format!("电子信箱2 {}", v));
+        }
+    }
+    if let Some(ref v) = person.im_account1 {
+        if v.contains(query) {
+            return Some(format!("即时通讯账号1 {}", v));
+        }
+    }
+    if let Some(ref v) = person.im_account2 {
+        if v.contains(query) {
+            return Some(format!("即时通讯账号2 {}", v));
+        }
+    }
+    if let Some(ref v) = person.im_account3 {
+        if v.contains(query) {
+            return Some(format!("即时通讯账号3 {}", v));
+        }
+    }
+    if let Some(ref v) = person.social_url1 {
+        if v.contains(query) {
+            return Some(format!("社群网页1 {}", v));
+        }
+    }
+    if let Some(ref v) = person.social_url2 {
+        if v.contains(query) {
+            return Some(format!("社群网页2 {}", v));
+        }
+    }
+    if let Some(ref v) = person.blood_type {
+        if v.contains(query) {
+            return Some(format!("血型 {}", v));
+        }
+    }
+    if let Some(ref v) = person.religion {
+        if v.contains(query) {
+            return Some(format!("宗教信仰 {}", v));
+        }
+    }
+    if let Some(ref v) = person.notes {
+        if v.contains(query) {
+            return Some(format!("备注 {}", v));
         }
     }
     if let Some(pos) = person.bio_markdown.find(query) {

@@ -44,6 +44,14 @@ pub struct ParsedMediaRef {
 }
 
 #[derive(Debug, Clone)]
+pub struct ParsedPersonMediaLink {
+    pub person_id: String,
+    pub xref: String,
+    pub role: Option<String>,
+    pub order: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ParsedGedcom {
     pub meta: GenealogyMeta,
     pub persons: Vec<Person>,
@@ -51,11 +59,16 @@ pub struct ParsedGedcom {
     pub family_children: Vec<FamilyChild>,
     pub events: Vec<LifeEvent>,
     pub media_refs: Vec<ParsedMediaRef>,
+    pub person_media_links: Vec<ParsedPersonMediaLink>,
     pub version: String,
 }
 
 fn unescape_value(s: &str) -> String {
-    s.replace("@@", "@")
+    if let Some(rest) = s.strip_prefix("@@") {
+        format!("@{}", rest)
+    } else {
+        s.to_string()
+    }
 }
 
 fn parse_line(line: &str) -> Option<(usize, Option<String>, String, String)> {
@@ -266,7 +279,7 @@ fn parse_gedcom_date_node(parent: &GedcomNode) -> Option<FlexDate> {
     })
 }
 
-fn parse_name(name_node: &GedcomNode) -> (String, String) {
+fn parse_name(name_node: &GedcomNode) -> (String, String, Option<String>) {
     let raw = name_node.value.trim();
     let mut surname = String::new();
     let mut given: String;
@@ -290,7 +303,19 @@ fn parse_name(name_node: &GedcomNode) -> (String, String) {
     if let Some(g) = name_node.child_value("GIVN") {
         given = g;
     }
-    (surname, given)
+    let middle = name_node
+        .child_value("_RL_MIDDLE")
+        .filter(|s| !s.is_empty());
+    if let Some(ref m) = middle {
+        if name_node.child_value("GIVN").is_none() {
+            if given == *m {
+                given = String::new();
+            } else if let Some(rest) = given.strip_suffix(m.as_str()) {
+                given = rest.trim().to_string();
+            }
+        }
+    }
+    (surname, given, middle)
 }
 
 fn parse_relation_type(raw: &str) -> ChildRelationType {
@@ -339,6 +364,7 @@ pub fn parse_gedcom(input: &str, device_id: &str, ts: i64) -> AppResult<ParsedGe
     let mut family_children: Vec<FamilyChild> = Vec::new();
     let mut events: Vec<LifeEvent> = Vec::new();
     let mut media_refs: Vec<ParsedMediaRef> = Vec::new();
+    let mut person_media_links: Vec<ParsedPersonMediaLink> = Vec::new();
 
     // First pass: HEAD, OBJE, and allocate INDI/FAM IDs
     for node in &forest {
@@ -409,10 +435,25 @@ pub fn parse_gedcom(input: &str, device_id: &str, ts: i64) -> AppResult<ParsedGe
         let Some(ref xref) = node.xref else { continue };
         let person_id = xref_to_person_id[xref].clone();
 
-        let (surname, given_name) = node
+        let (surname, given_name, middle_name) = node
             .child("NAME")
             .map(parse_name)
-            .unwrap_or_else(|| (String::new(), "未具名".to_string()));
+            .unwrap_or_else(|| (String::new(), "未具名".to_string(), None));
+
+        for obje in node.children_by_tag("OBJE") {
+            let link_xref = obje.value.trim().to_string();
+            if !link_xref.starts_with('@') {
+                continue;
+            }
+            person_media_links.push(ParsedPersonMediaLink {
+                person_id: person_id.clone(),
+                xref: link_xref,
+                role: obje.child_value("_RL_MEDIA_ROLE"),
+                order: obje
+                    .child_value("_RL_MEDIA_ORDER")
+                    .and_then(|s| s.parse::<usize>().ok()),
+            });
+        }
 
         let courtesy_name = node
             .child_value("_RL_COURTESY")
@@ -450,6 +491,27 @@ pub fn parse_gedcom(input: &str, device_id: &str, ts: i64) -> AppResult<ParsedGe
         };
 
         let avatar_asset_hash = node.child_value("_RL_AVATAR_SHA256");
+        let foreign_name1 = node.child_value("_RL_FOREIGN_NAME1");
+        let foreign_name2 = node.child_value("_RL_FOREIGN_NAME2");
+        let alias = node.child_value("_RL_ALIAS");
+        let current_residence = node.child_value("_RL_RESIDENCE");
+        let occupation = node.child_value("_RL_OCCUPATION");
+        let organization = node.child_value("_RL_ORG");
+        let job_title = node.child_value("_RL_JOB_TITLE");
+        let highest_education = node.child_value("_RL_EDUCATION");
+        let alma_mater = node.child_value("_RL_ALMA_MATER");
+        let phone1 = node.child_value("_RL_PHONE1");
+        let phone2 = node.child_value("_RL_PHONE2");
+        let email1 = node.child_value("_RL_EMAIL1");
+        let email2 = node.child_value("_RL_EMAIL2");
+        let im_account1 = node.child_value("_RL_IM1");
+        let im_account2 = node.child_value("_RL_IM2");
+        let im_account3 = node.child_value("_RL_IM3");
+        let social_url1 = node.child_value("_RL_SOCIAL_URL1");
+        let social_url2 = node.child_value("_RL_SOCIAL_URL2");
+        let blood_type = node.child_value("_RL_BLOOD_TYPE");
+        let religion = node.child_value("_RL_RELIGION");
+        let notes = node.child_value("_RL_PERSON_NOTES");
         let bio_markdown = node.child_value("NOTE").unwrap_or_default();
         let custom_fields = node
             .child_value("_RL_CUSTOM")
@@ -508,6 +570,7 @@ pub fn parse_gedcom(input: &str, device_id: &str, ts: i64) -> AppResult<ParsedGe
         persons.push(Person {
             id: person_id,
             surname,
+            middle_name,
             given_name,
             courtesy_name,
             art_name,
@@ -521,6 +584,28 @@ pub fn parse_gedcom(input: &str, device_id: &str, ts: i64) -> AppResult<ParsedGe
             birth_place,
             burial_place,
             avatar_asset_hash,
+            life_photo_hashes: Vec::new(),
+            foreign_name1,
+            foreign_name2,
+            alias,
+            current_residence,
+            occupation,
+            organization,
+            job_title,
+            highest_education,
+            alma_mater,
+            phone1,
+            phone2,
+            email1,
+            email2,
+            im_account1,
+            im_account2,
+            im_account3,
+            social_url1,
+            social_url2,
+            blood_type,
+            religion,
+            notes,
             bio_markdown,
             custom_fields,
             updated_at: ts,
@@ -634,6 +719,7 @@ pub fn parse_gedcom(input: &str, device_id: &str, ts: i64) -> AppResult<ParsedGe
         family_children,
         events,
         media_refs,
+        person_media_links,
         version,
     })
 }

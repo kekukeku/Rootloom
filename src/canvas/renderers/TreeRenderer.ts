@@ -3,15 +3,18 @@ import * as d3 from "d3";
 import type { QuickRelationKind } from "../../types/domain";
 import type {
   FilterState,
+  GenealogyGraph,
   LayoutEdge,
   LayoutNode,
   LayoutResult,
   LayoutUnion,
+  NodePoint,
   ViewportTransform,
 } from "../../types/graph";
 import { formatLifespan, fullName } from "../../lib/dateFormat";
 import { matchesFilter } from "../../store/useGenealogyStore";
 import { CARD_HEIGHT, CARD_WIDTH } from "../layout/dagLayout";
+import type { IncrementalLayoutUpdater } from "../layout/dagLayout";
 
 export interface TreeRendererCallbacks {
   onSelectPerson: (id: string | null) => void;
@@ -19,13 +22,18 @@ export interface TreeRendererCallbacks {
   onQuickAdd: (personId: string, kind: QuickRelationKind) => void;
   onToggleCollapse: (personId: string) => void;
   onViewportChange: (transform: ViewportTransform) => void;
+  onMovePerson: (personId: string, pos: NodePoint) => void;
 }
 
 export interface TreeRenderState {
+  graph: GenealogyGraph;
   layout: LayoutResult;
   selectedPersonId: string | null;
   filters: FilterState;
   hasActiveFilter: boolean;
+  avatarUrls: Record<string, string>;
+  manualPersonIds: ReadonlySet<string>;
+  layoutUpdater?: IncrementalLayoutUpdater;
 }
 
 interface QuickBtnSpec {
@@ -54,8 +62,42 @@ export class TreeRenderer {
   private readonly zoom: d3.ZoomBehavior<SVGSVGElement, unknown>;
   private readonly callbacks: TreeRendererCallbacks;
   private lastLayout: LayoutResult | null = null;
+  private layoutUpdater: IncrementalLayoutUpdater | null = null;
   private rafPending = false;
   private pendingTransform: ViewportTransform = { x: 0, y: 0, k: 1 };
+  private effectivePositions = new Map<string, NodePoint>();
+  private manualIds = new Set<string>();
+  private selectedPersonId: string | null = null;
+  private cardEls = new Map<string, SVGGElement>();
+  private unionEls = new Map<string, SVGCircleElement>();
+  private edgeEls = new Map<
+    string,
+    {
+      group: SVGGElement;
+      path: SVGPathElement;
+      badgeBg: SVGCircleElement;
+      badgeText: SVGTextElement;
+    }
+  >();
+  private topologyKey = "";
+  private activeDrag: {
+    personId: string;
+    startClientX: number;
+    startClientY: number;
+    moved: boolean;
+    currentPos: NodePoint;
+    pendingPos: NodePoint | null;
+    rafId: number | null;
+  } | null = null;
+  private lastDragEndAt = -Infinity;
+  private resetState: {
+    movedIds: string[];
+    startPositions: Map<string, NodePoint>;
+    currentPositions: Map<string, NodePoint>;
+    timer: d3.Timer | null;
+    topologyKey: string;
+    onComplete: () => void;
+  } | null = null;
 
   constructor(svgEl: SVGSVGElement, callbacks: TreeRendererCallbacks) {
     this.svgEl = svgEl;
@@ -78,6 +120,17 @@ export class TreeRenderer {
       .attr("r", 1.1)
       .attr("fill", "var(--dot-grid)");
 
+    defs
+      .append("clipPath")
+      .attr("id", "rl-avatar-clip")
+      .append("rect")
+      .attr("x", -CARD_WIDTH / 2 + 14)
+      .attr("y", -22)
+      .attr("width", 40)
+      .attr("height", 40)
+      .attr("rx", 8)
+      .attr("ry", 8);
+
     this.svg
       .append("rect")
       .attr("width", "100%")
@@ -96,7 +149,7 @@ export class TreeRenderer {
 
     this.zoom = d3
       .zoom<SVGSVGElement, unknown>()
-      .scaleExtent([0.14, 2.5])
+      .scaleExtent([0.08, 2.5])
       .on("zoom", (event: d3.D3ZoomEvent<SVGSVGElement, unknown>) => {
         const { x, y, k } = event.transform;
         this.rootG.attr("transform", `translate(${x}, ${y}) scale(${k})`);
@@ -114,14 +167,54 @@ export class TreeRenderer {
   }
 
   public render(state: TreeRenderState): void {
-    this.lastLayout = state.layout;
-    this.renderEdges(state.layout.edges);
-    this.renderUnions(state.layout.unions);
-    this.renderNodes(state.layout.nodes, state.selectedPersonId, state.filters, state.hasActiveFilter);
-    this.renderQuickOverlay(state.layout.nodes, state.selectedPersonId);
+    const layout = state.layout;
+    this.lastLayout = layout;
+    this.layoutUpdater = state.layoutUpdater ?? null;
+    this.manualIds = new Set(state.manualPersonIds);
+    this.selectedPersonId = state.selectedPersonId;
+
+    const nextTopologyKey = this.computeTopologyKey(layout);
+    if (this.resetState && nextTopologyKey !== this.resetState.topologyKey) {
+      this.cancelResetAnimation();
+    }
+    this.topologyKey = nextTopologyKey;
+
+    this.effectivePositions = new Map<string, NodePoint>();
+    for (const n of layout.nodes) {
+      this.effectivePositions.set(n.person.id, { x: n.x, y: n.y });
+    }
+
+    this.renderEdges(layout.edges);
+    this.renderUnions(layout.unions);
+    this.renderNodes(
+      layout.nodes,
+      state.selectedPersonId,
+      state.filters,
+      state.hasActiveFilter,
+      state.avatarUrls
+    );
+    this.renderQuickOverlay(layout.nodes, state.selectedPersonId);
+
+    if (this.activeDrag && this.activeDrag.moved) {
+      this.overlayG.style("display", "none");
+      this.applyLiveDragPosition(
+        this.activeDrag.personId,
+        this.activeDrag.currentPos
+      );
+    }
+
+    if (this.resetState) {
+      const positions = new Map<string, NodePoint>();
+      for (const id of this.resetState.movedIds) {
+        const p = this.resetState.currentPositions.get(id);
+        if (p) positions.set(id, { x: p.x, y: p.y });
+      }
+      this.applyResetPositions(this.resetState.movedIds, positions);
+    }
   }
 
   private renderEdges(edges: LayoutEdge[]): void {
+    this.edgeEls.clear();
     const edgeGroups = this.edgesG
       .selectAll<SVGGElement, LayoutEdge>("g.rl-edge")
       .data(edges, (d) => d.id);
@@ -182,14 +275,30 @@ export class TreeRenderer {
       .text((d) => d.label ?? "");
 
     edgeGroups.exit().remove();
+
+    const self = this;
+    merged.each(function (d) {
+      const group = this as SVGGElement;
+      const path = group.querySelector<SVGPathElement>("path.rl-edge-path");
+      const badgeBg = group.querySelector<SVGCircleElement>(
+        "circle.rl-edge-badge-bg"
+      );
+      const badgeText = group.querySelector<SVGTextElement>(
+        "text.rl-edge-badge-text"
+      );
+      if (path && badgeBg && badgeText) {
+        self.edgeEls.set(d.id, { group, path, badgeBg, badgeText });
+      }
+    });
   }
 
   private renderUnions(unions: LayoutUnion[]): void {
+    this.unionEls.clear();
     const dots = this.unionsG
       .selectAll<SVGCircleElement, LayoutUnion>("circle.rl-union-dot")
       .data(unions, (d) => d.familyId);
 
-    dots
+    const mergedDots = dots
       .enter()
       .append("circle")
       .attr("class", "rl-union-dot")
@@ -206,14 +315,21 @@ export class TreeRenderer {
       .attr("stroke-width", 1.2);
 
     dots.exit().remove();
+
+    const self = this;
+    mergedDots.each(function (d) {
+      self.unionEls.set(d.familyId, this as SVGCircleElement);
+    });
   }
 
   private renderNodes(
     nodes: LayoutNode[],
     selectedPersonId: string | null,
     filters: FilterState,
-    hasActiveFilter: boolean
+    hasActiveFilter: boolean,
+    avatarUrls: Record<string, string>
   ): void {
+    this.cardEls.clear();
     const groups = this.nodesG
       .selectAll<SVGGElement, LayoutNode>("g.rl-card-group")
       .data(nodes, (d) => d.person.id);
@@ -222,14 +338,35 @@ export class TreeRenderer {
       .enter()
       .append("g")
       .attr("class", "rl-card-group")
+      .style("cursor", "grab")
       .on("click", (event: MouseEvent, d) => {
         event.stopPropagation();
+        if (this.isJustDragged()) return;
         this.callbacks.onSelectPerson(d.person.id);
       })
       .on("dblclick", (event: MouseEvent, d) => {
         event.stopPropagation();
+        if (this.isJustDragged()) return;
         this.callbacks.onSetFocalPerson(d.person.id);
-      });
+      })
+      .call(
+        d3
+          .drag<SVGGElement, LayoutNode>()
+          .container(() => this.nodesG.node()!)
+          .filter((event: MouseEvent) => {
+            if (event.ctrlKey || event.button) return false;
+            const target = event.target as Element | null;
+            return !target?.closest?.(".rl-collapse-btn");
+          })
+          .subject((_event, d) => {
+            const live = this.getLivePosition(d.person.id);
+            return live ? { x: live.x, y: live.y } : { x: d.x, y: d.y };
+          })
+          .clickDistance(4)
+          .on("start", (event, d) => this.handleDragStart(event, d))
+          .on("drag", (event, d) => this.handleDrag(event, d))
+          .on("end", (event, d) => this.handleDragEnd(event, d))
+      );
 
     // Main card rect
     enter
@@ -261,6 +398,17 @@ export class TreeRenderer {
       .attr("width", 40)
       .attr("height", 40)
       .attr("rx", 8);
+
+    enter
+      .append("image")
+      .attr("class", "rl-seal-avatar")
+      .attr("x", -CARD_WIDTH / 2 + 14)
+      .attr("y", -22)
+      .attr("width", 40)
+      .attr("height", 40)
+      .attr("preserveAspectRatio", "xMidYMid slice")
+      .attr("clip-path", "url(#rl-avatar-clip)")
+      .style("display", "none");
 
     enter
       .append("text")
@@ -405,6 +553,25 @@ export class TreeRenderer {
         return (d.person.surname || name).slice(0, 1);
       });
 
+    merged.each(function (d) {
+      const group = d3.select(this);
+      const url = d.person.avatarAssetHash
+        ? avatarUrls[d.person.avatarAssetHash]
+        : undefined;
+      const img = group.select<SVGImageElement>("image.rl-seal-avatar");
+      const currentHref = img.attr("href");
+      if (url) {
+        if (currentHref !== url) img.attr("href", url);
+        img.style("display", "");
+      } else {
+        if (currentHref) img.attr("href", null);
+        img.style("display", "none");
+      }
+      group
+        .select<SVGTextElement>("text.rl-seal-char")
+        .style("display", url ? "none" : "");
+    });
+
     merged
       .select<SVGTextElement>("text.rl-name")
       .text((d) => {
@@ -456,6 +623,11 @@ export class TreeRenderer {
       .text((d) => (d.isCollapsed ? `+${d.hiddenDescendantCount || ""}` : "−"));
 
     groups.exit().remove();
+
+    const self = this;
+    merged.each(function (d) {
+      self.cardEls.set(d.person.id, this as SVGGElement);
+    });
   }
 
   private renderQuickOverlay(
@@ -471,6 +643,7 @@ export class TreeRenderer {
 
     const g = this.overlayG
       .append("g")
+      .attr("class", "rl-overlay-anchor")
       .attr("transform", `translate(${selectedNode.x}, ${selectedNode.y})`);
 
     for (const spec of QUICK_BUTTONS) {
@@ -506,6 +679,281 @@ export class TreeRenderer {
     }
   }
 
+  private isJustDragged(): boolean {
+    return performance.now() - this.lastDragEndAt < 300;
+  }
+
+  private getLivePosition(personId: string): NodePoint | undefined {
+    if (this.activeDrag && this.activeDrag.personId === personId) {
+      return this.activeDrag.currentPos;
+    }
+    const eff = this.effectivePositions.get(personId);
+    if (eff) return eff;
+    const node = this.lastLayout?.nodes.find((n) => n.person.id === personId);
+    return node ? { x: node.x, y: node.y } : undefined;
+  }
+
+  private handleDragStart(
+    event: d3.D3DragEvent<SVGGElement, LayoutNode, NodePoint>,
+    d: LayoutNode
+  ): void {
+    this.cancelResetAnimation(true);
+    const src = event.sourceEvent as MouseEvent | undefined;
+    const pos = this.getLivePosition(d.person.id) ?? { x: d.x, y: d.y };
+    this.activeDrag = {
+      personId: d.person.id,
+      startClientX: src?.clientX ?? 0,
+      startClientY: src?.clientY ?? 0,
+      moved: false,
+      currentPos: pos,
+      pendingPos: null,
+      rafId: null,
+    };
+  }
+
+  private handleDrag(
+    event: d3.D3DragEvent<SVGGElement, LayoutNode, NodePoint>,
+    d: LayoutNode
+  ): void {
+    const drag = this.activeDrag;
+    if (!drag || drag.personId !== d.person.id) return;
+    const src = event.sourceEvent as MouseEvent | undefined;
+    const dx = (src?.clientX ?? drag.startClientX) - drag.startClientX;
+    const dy = (src?.clientY ?? drag.startClientY) - drag.startClientY;
+    if (!drag.moved) {
+      if (Math.hypot(dx, dy) <= 4) return;
+      drag.moved = true;
+      this.overlayG.style("display", "none");
+      const cardEl = this.cardEls.get(drag.personId);
+      if (cardEl) cardEl.style.cursor = "grabbing";
+    }
+
+    const pos = { x: event.x, y: event.y };
+    drag.currentPos = pos;
+    drag.pendingPos = pos;
+    if (drag.rafId === null) {
+      drag.rafId = window.requestAnimationFrame(() => {
+        const cur = this.activeDrag;
+        if (!cur) return;
+        cur.rafId = null;
+        if (cur.pendingPos) {
+          const p = cur.pendingPos;
+          cur.pendingPos = null;
+          this.applyLiveDragPosition(cur.personId, p);
+        }
+      });
+    }
+  }
+
+  private handleDragEnd(
+    _event: d3.D3DragEvent<SVGGElement, LayoutNode, NodePoint>,
+    d: LayoutNode
+  ): void {
+    const drag = this.activeDrag;
+    if (!drag || drag.personId !== d.person.id) return;
+    this.activeDrag = null;
+    if (drag.rafId !== null) {
+      window.cancelAnimationFrame(drag.rafId);
+      drag.rafId = null;
+    }
+    if (!drag.moved) {
+      drag.pendingPos = null;
+      return;
+    }
+
+    const finalPos = drag.pendingPos ?? drag.currentPos;
+    drag.pendingPos = null;
+    const cardEl = this.cardEls.get(drag.personId);
+    if (cardEl) cardEl.style.cursor = "grab";
+    this.applyLiveDragPosition(drag.personId, { x: finalPos.x, y: finalPos.y });
+    this.overlayG.style("display", null);
+    this.updateOverlayPosition(drag.personId, finalPos);
+    this.lastDragEndAt = performance.now();
+    this.callbacks.onMovePerson(drag.personId, {
+      x: finalPos.x,
+      y: finalPos.y,
+    });
+  }
+
+  private applyLiveDragPosition(personId: string, pos: NodePoint): void {
+    this.effectivePositions.set(personId, { x: pos.x, y: pos.y });
+    const cardEl = this.cardEls.get(personId);
+    if (cardEl) {
+      cardEl.setAttribute("transform", `translate(${pos.x}, ${pos.y})`);
+    }
+    const manual = new Set(this.manualIds);
+    manual.add(personId);
+    this.recomputeGeometryForPersons([personId], manual);
+  }
+
+  private recomputeGeometryForPersons(
+    personIds: string[],
+    manualIds: ReadonlySet<string>
+  ): void {
+    const updater = this.layoutUpdater;
+    if (!updater || personIds.length === 0) return;
+    const affected = updater.getAffectedFamilyIds(personIds);
+    if (affected.length === 0) return;
+    const geom = updater.computeGeometry(
+      affected,
+      this.effectivePositions,
+      manualIds
+    );
+    this.applyGeometryUpdate(geom);
+  }
+
+  private applyGeometryUpdate(geom: {
+    unions: LayoutUnion[];
+    edges: LayoutEdge[];
+  }): void {
+    for (const u of geom.unions) {
+      const el = this.unionEls.get(u.familyId);
+      if (!el) continue;
+      el.setAttribute("cx", String(u.x));
+      el.setAttribute("cy", String(u.y));
+    }
+    for (const e of geom.edges) {
+      const els = this.edgeEls.get(e.id);
+      if (!els) continue;
+      els.path.setAttribute("d", e.path);
+      const lx = e.labelX ?? 0;
+      const ly = e.labelY ?? 0;
+      els.badgeBg.setAttribute("cx", String(lx));
+      els.badgeBg.setAttribute("cy", String(ly));
+      els.badgeText.setAttribute("x", String(lx));
+      els.badgeText.setAttribute("y", String(ly));
+    }
+  }
+
+  private applyResetPositions(
+    movedIds: string[],
+    positions: Map<string, NodePoint>
+  ): void {
+    for (const [id, pos] of positions.entries()) {
+      this.effectivePositions.set(id, { x: pos.x, y: pos.y });
+      const cardEl = this.cardEls.get(id);
+      if (cardEl) {
+        cardEl.setAttribute("transform", `translate(${pos.x}, ${pos.y})`);
+      }
+    }
+    if (this.selectedPersonId) {
+      const selectedPos = positions.get(this.selectedPersonId);
+      if (selectedPos) {
+        this.updateOverlayPosition(this.selectedPersonId, selectedPos);
+      }
+    }
+    // ponytail: keep adaptive Bézier routing active while cards are still mid-flight so lines never jump to bridge/inverted elbows before arriving at auto positions
+    this.recomputeGeometryForPersons(movedIds, new Set(movedIds));
+  }
+
+  private updateOverlayPosition(personId: string, pos: NodePoint): void {
+    if (this.selectedPersonId !== personId) return;
+    const anchor = this.overlayG.select<SVGGElement>(
+      "g.rl-overlay-anchor"
+    );
+    if (!anchor.empty()) {
+      anchor.attr("transform", `translate(${pos.x}, ${pos.y})`);
+    }
+  }
+
+  private computeTopologyKey(layout: LayoutResult): string {
+    let key = layout.focalNodeId ?? "";
+    for (const n of layout.nodes) key += `|n:${n.person.id}`;
+    for (const e of layout.edges) key += `|e:${e.id}`;
+    return key;
+  }
+
+  private cancelResetAnimation(flushCompletion = false): void {
+    if (!this.resetState) return;
+    const prev = this.resetState;
+    this.resetState = null;
+    prev.timer?.stop();
+    if (flushCompletion) {
+      prev.onComplete();
+    }
+  }
+
+  public animateResetToAuto(onComplete: () => void): void {
+    this.cancelResetAnimation();
+    if (this.activeDrag) {
+      if (this.activeDrag.rafId !== null) {
+        window.cancelAnimationFrame(this.activeDrag.rafId);
+      }
+      this.activeDrag = null;
+      this.overlayG.style("display", null);
+    }
+
+    const layout = this.lastLayout;
+    const auto = layout?.autoPositions;
+    if (!layout || !auto) {
+      onComplete();
+      return;
+    }
+
+    const movedIds: string[] = [];
+    const startPositions = new Map<string, NodePoint>();
+    for (const n of layout.nodes) {
+      const id = n.person.id;
+      if (!this.manualIds.has(id)) continue;
+      const target = auto[id];
+      if (!target) continue;
+      const cur = this.effectivePositions.get(id) ?? { x: n.x, y: n.y };
+      if (
+        Math.abs(cur.x - target.x) < 0.01 &&
+        Math.abs(cur.y - target.y) < 0.01
+      ) {
+        continue;
+      }
+      movedIds.push(id);
+      startPositions.set(id, { x: cur.x, y: cur.y });
+    }
+
+    if (movedIds.length === 0 || movedIds.length > 150) {
+      onComplete();
+      return;
+    }
+
+    const currentPositions = new Map(startPositions);
+    const topologyKey =
+      this.topologyKey || this.computeTopologyKey(layout);
+    const duration = 240;
+    const resetState = {
+      movedIds,
+      startPositions,
+      currentPositions,
+      timer: null as d3.Timer | null,
+      topologyKey,
+      onComplete,
+    };
+    const timer = d3.timer((elapsed) => {
+      if (this.resetState !== resetState) {
+        resetState.timer?.stop();
+        return;
+      }
+      const progress = Math.min(1, elapsed / duration);
+      const eased = 1 - Math.pow(1 - progress, 3);
+      const positions = new Map<string, NodePoint>();
+      for (const id of movedIds) {
+        const start = startPositions.get(id)!;
+        const target = auto[id]!;
+        const pos = {
+          x: start.x + (target.x - start.x) * eased,
+          y: start.y + (target.y - start.y) * eased,
+        };
+        currentPositions.set(id, pos);
+        positions.set(id, pos);
+      }
+      this.applyResetPositions(movedIds, positions);
+      if (progress >= 1) {
+        resetState.timer?.stop();
+        this.resetState = null;
+        onComplete();
+      }
+    });
+    resetState.timer = timer;
+    this.resetState = resetState;
+  }
+
   public fitToView(animate = true): void {
     if (!this.lastLayout || this.lastLayout.nodes.length === 0) return;
     const { width, height } = this.svgEl.getBoundingClientRect();
@@ -513,7 +961,7 @@ export class TreeRenderer {
 
     const b = this.lastLayout.bounds;
     const scale = Math.max(
-      0.2,
+      0.08,
       Math.min(1.15, Math.min(width / b.width, height / b.height) * 0.9)
     );
     const centerX = (b.minX + b.maxX) / 2;
@@ -561,6 +1009,11 @@ export class TreeRenderer {
   }
 
   public dispose(): void {
+    this.cancelResetAnimation();
+    if (this.activeDrag && this.activeDrag.rafId !== null) {
+      window.cancelAnimationFrame(this.activeDrag.rafId);
+    }
+    this.activeDrag = null;
     this.svg.on(".zoom", null);
   }
 }

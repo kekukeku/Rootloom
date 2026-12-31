@@ -58,8 +58,12 @@ export function formatFlexDateDetail(date: FlexDate | null): string {
   return parts.join(" ") || "未记录";
 }
 
-export function fullName(person: Pick<Person, "surname" | "givenName">): string {
-  const combined = `${person.surname}${person.givenName}`.trim();
+export function fullName(
+  person: Pick<Person, "surname" | "givenName"> & {
+    middleName?: string | null;
+  }
+): string {
+  const combined = `${person.surname}${person.middleName ?? ""}${person.givenName}`.trim();
   return combined || "未具名";
 }
 

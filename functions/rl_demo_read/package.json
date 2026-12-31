@@ -1,0 +1,13 @@
+{
+  "name": "rl_demo_read",
+  "version": "0.1.0",
+  "private": true,
+  "type": "commonjs",
+  "main": "index.js",
+  "scripts": {
+    "test": "node --test test/*.test.cjs"
+  },
+  "dependencies": {
+    "@cloudbase/node-sdk": "4.3.0"
+  }
+}

@@ -20,6 +20,7 @@ import {
 
 import { useGenealogyStore } from "../../store/useGenealogyStore";
 import { type ActiveView, useUiStore } from "../../store/useUiStore";
+import { isBrowserMode } from "../../lib/ipc";
 
 const VIEW_TABS: Array<{ id: ActiveView; label: string; icon: typeof GitBranch }> = [
   { id: "tree", label: "世系图", icon: GitBranch },
@@ -132,31 +133,37 @@ export function TopToolbar() {
                   <Settings2 className="h-3.5 w-3.5 text-[var(--ink-secondary)]" />
                   族谱堂号与字辈诗设置
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    setWorkspaceModal("blank");
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)]"
-                >
-                  <FilePlus2 className="h-3.5 w-3.5 text-[var(--ink-secondary)]" />
-                  新建空白族谱
-                </button>
-                <div className="my-1 border-t border-[var(--border-subtle)]" />
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    if (window.confirm("确定重置当前数据并重新载入「江南林氏 · 崇本堂」示例族谱吗？")) {
-                      void resetWithSample();
-                    }
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs text-[var(--accent-vermilion)] hover:bg-[var(--accent-vermilion-soft)]"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  恢复示例家族数据
-                </button>
+                {!isBrowserMode && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setWorkspaceModal("blank");
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)]"
+                  >
+                    <FilePlus2 className="h-3.5 w-3.5 text-[var(--ink-secondary)]" />
+                    新建空白族谱
+                  </button>
+                )}
+                {!isBrowserMode && (
+                  <>
+                    <div className="my-1 border-t border-[var(--border-subtle)]" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        if (window.confirm("确定重置当前数据并重新载入「江南林氏 · 崇本堂」示例族谱吗？")) {
+                          void resetWithSample();
+                        }
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs text-[var(--accent-vermilion)] hover:bg-[var(--accent-vermilion-soft)]"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      恢复示例家族数据
+                    </button>
+                  </>
+                )}
               </div>
             </>
           )}
@@ -262,16 +269,25 @@ export function TopToolbar() {
           )}
         </button>
 
-        <button
-          type="button"
-          onClick={() => setSyncModalOpen(true)}
-          className="flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1 text-[11px] text-[var(--ink-secondary)] transition hover:border-[var(--accent-indigo)] hover:text-[var(--ink-primary)]"
-          title="打开多云同步配置中心（BYOS）"
-        >
-          <span className={`h-2 w-2 rounded-full ${syncDotClass}`} />
-          <Cloud className="h-3 w-3" />
-          <span>{syncLabel}</span>
-        </button>
+        {isBrowserMode ? (
+          <span
+            className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] text-[var(--ink-muted)]"
+            title="浏览器示范版仅使用内置虚构数据，编辑保存在此浏览器分页内，不连接云端。"
+          >
+            虚构示范 · 无云同步
+          </span>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setSyncModalOpen(true)}
+            className="flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1 text-[11px] text-[var(--ink-secondary)] transition hover:border-[var(--accent-indigo)] hover:text-[var(--ink-primary)]"
+            title="打开多云同步配置中心（BYOS）"
+          >
+            <span className={`h-2 w-2 rounded-full ${syncDotClass}`} />
+            <Cloud className="h-3 w-3" />
+            <span>{syncLabel}</span>
+          </button>
+        )}
       </div>
     </header>
   );

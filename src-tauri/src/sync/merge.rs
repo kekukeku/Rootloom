@@ -11,9 +11,11 @@ pub struct MergeOutcome {
     pub changed_vs_remote: bool,
 }
 
-fn field_label_cn(field: &str) -> &'static str {
+pub(crate) fn field_label_cn(field: &str) -> &'static str {
     match field {
+        "id" => "标识",
         "surname" => "姓氏",
+        "middleName" => "中间名",
         "givenName" => "名",
         "courtesyName" => "字",
         "artName" => "号",
@@ -27,12 +29,34 @@ fn field_label_cn(field: &str) -> &'static str {
         "birthPlace" => "出生地",
         "burialPlace" => "葬地",
         "bioMarkdown" => "生平传记",
+        "customFields" => "扩展字段",
         "avatarAssetHash" => "头像附件",
+        "lifePhotoHashes" => "生活照",
         "partner1Id" => "配偶一",
         "partner2Id" => "配偶二",
         "unionType" => "婚姻状态",
         "startDate" => "开始日期",
         "endDate" => "结束日期",
+        "foreignName1" => "外文名1",
+        "foreignName2" => "外文名2",
+        "alias" => "别名",
+        "currentResidence" => "现居地",
+        "occupation" => "职业",
+        "organization" => "单位",
+        "jobTitle" => "职称",
+        "highestEducation" => "最高学历",
+        "almaMater" => "毕业院校",
+        "phone1" => "电话1",
+        "phone2" => "电话2",
+        "email1" => "电子信箱1",
+        "email2" => "电子信箱2",
+        "imAccount1" => "即时通讯账号1",
+        "imAccount2" => "即时通讯账号2",
+        "imAccount3" => "即时通讯账号3",
+        "socialUrl1" => "社群网页1",
+        "socialUrl2" => "社群网页2",
+        "bloodType" => "血型",
+        "religion" => "宗教信仰",
         "notes" => "备注",
         "relationType" => "亲缘关系",
         "birthOrder" => "排行",
@@ -47,6 +71,8 @@ fn field_label_cn(field: &str) -> &'static str {
         "ancestralHome" => "祖籍",
         "generationPoem" => "字辈诗",
         "generationOffset" => "起始世代号",
+        "updatedAt" => "更新时间",
+        "deviceId" => "设备标识",
         "deletedAt" => "删除状态（墓碑）",
         _ => "字段",
     }
@@ -110,6 +136,7 @@ pub fn merge_json_entity(
     }
 
     let mut merged = Map::new();
+    let null_val = Value::Null;
     let mut conflicts: Vec<SyncConflictItem> = Vec::new();
     let mut changed_vs_local = false;
     let mut changed_vs_remote = false;
@@ -145,7 +172,7 @@ pub fn merge_json_entity(
             continue;
         }
 
-        let bv_opt = base_obj.and_then(|b| b.get(&key));
+        let bv_opt = base_obj.map(|b| b.get(&key).unwrap_or(&null_val));
 
         // 3-way clean merge when only one side changed relative to base
         if let Some(bv) = bv_opt {

@@ -41,6 +41,9 @@ pub fn run() {
             commands::person::update_person,
             commands::person::soft_delete_person,
             commands::person::search_persons,
+            commands::person::preview_avatar_file,
+            commands::person::preview_image_file,
+            commands::person::get_media_data_url,
             commands::family::create_family,
             commands::family::update_family,
             commands::family::add_quick_relation,
@@ -938,5 +941,1042 @@ mod tests {
         assert_eq!(final_p.courtesy_name.as_deref(), Some("慕溪A"));
         assert_eq!(final_p.art_name.as_deref(), Some("松涛居士"));
         assert_eq!(final_p.birth_place.as_deref(), Some("苏州木渎镇"));
+    }
+
+    const EXTRA_KEYS: [&str; 21] = [
+        "foreignName1",
+        "foreignName2",
+        "alias",
+        "currentResidence",
+        "occupation",
+        "organization",
+        "jobTitle",
+        "highestEducation",
+        "almaMater",
+        "phone1",
+        "phone2",
+        "email1",
+        "email2",
+        "imAccount1",
+        "imAccount2",
+        "imAccount3",
+        "socialUrl1",
+        "socialUrl2",
+        "bloodType",
+        "religion",
+        "notes",
+    ];
+
+    const EXTRA_VALUES: [(&str, &str); 21] = [
+        ("foreignName1", "Lin Dehuai"),
+        ("foreignName2", "Dehuai Lin"),
+        ("alias", "阿德"),
+        ("currentResidence", "江苏苏州"),
+        ("occupation", "中学教师"),
+        ("organization", "苏州中学"),
+        ("jobTitle", "高级教师"),
+        ("highestEducation", "硕士"),
+        ("almaMater", "苏州大学"),
+        ("phone1", "+886-912-3456"),
+        ("phone2", "0512-12345678"),
+        ("email1", "a@b.com"),
+        ("email2", "dehuai@example.com"),
+        ("imAccount1", "wx_dehuai"),
+        ("imAccount2", "qq_123456"),
+        ("imAccount3", "tg_dehuai"),
+        ("socialUrl1", "https://x.com/foo"),
+        ("socialUrl2", "https://example.com/profile"),
+        ("bloodType", "A"),
+        ("religion", "佛教"),
+        ("notes", "第一行备注\n第二行备注"),
+    ];
+
+    const EXTRA_GEDCOM_TAGS: [(&str, &str); 21] = [
+        ("_RL_FOREIGN_NAME1", "外文名1"),
+        ("_RL_FOREIGN_NAME2", "外文名2"),
+        ("_RL_ALIAS", "别名"),
+        ("_RL_RESIDENCE", "现居地"),
+        ("_RL_OCCUPATION", "职业"),
+        ("_RL_ORG", "单位"),
+        ("_RL_JOB_TITLE", "职称"),
+        ("_RL_EDUCATION", "最高学历"),
+        ("_RL_ALMA_MATER", "毕业院校"),
+        ("_RL_PHONE1", "电话1"),
+        ("_RL_PHONE2", "电话2"),
+        ("_RL_EMAIL1", "电子信箱1"),
+        ("_RL_EMAIL2", "电子信箱2"),
+        ("_RL_IM1", "即时通讯账号1"),
+        ("_RL_IM2", "即时通讯账号2"),
+        ("_RL_IM3", "即时通讯账号3"),
+        ("_RL_SOCIAL_URL1", "社群网页1"),
+        ("_RL_SOCIAL_URL2", "社群网页2"),
+        ("_RL_BLOOD_TYPE", "血型"),
+        ("_RL_RELIGION", "宗教信仰"),
+        ("_RL_PERSON_NOTES", "备注"),
+    ];
+
+    fn create_input_with_extras(pairs: &[(&str, &str)]) -> CreatePersonInput {
+        let mut map = serde_json::Map::new();
+        map.insert("surname".to_string(), serde_json::json!("林"));
+        map.insert("givenName".to_string(), serde_json::json!("德怀"));
+        map.insert("gender".to_string(), serde_json::json!("M"));
+        map.insert("isLiving".to_string(), serde_json::json!(false));
+        for (k, v) in pairs {
+            map.insert(k.to_string(), serde_json::json!(v));
+        }
+        serde_json::from_value(serde_json::Value::Object(map)).unwrap()
+    }
+
+    #[test]
+    fn test_migration_v2_to_v4_upgrade_idempotent_and_columns() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("v2.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+             INSERT INTO schema_migrations (version, applied_at) VALUES (1, 0), (2, 0);
+             CREATE TABLE persons (
+                id TEXT PRIMARY KEY,
+                surname TEXT NOT NULL DEFAULT '',
+                given_name TEXT NOT NULL DEFAULT '',
+                courtesy_name TEXT,
+                art_name TEXT,
+                gender TEXT NOT NULL DEFAULT 'U',
+                generation_num INTEGER,
+                generation_char TEXT,
+                branch_name TEXT,
+                birth_date TEXT,
+                death_date TEXT,
+                is_living INTEGER NOT NULL DEFAULT 1,
+                birth_place TEXT,
+                burial_place TEXT,
+                avatar_asset_hash TEXT,
+                bio_markdown TEXT NOT NULL DEFAULT '',
+                custom_fields TEXT NOT NULL DEFAULT '{}',
+                updated_at INTEGER NOT NULL,
+                deleted_at INTEGER,
+                device_id TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        crate::db::migrations::run_migrations(&conn).unwrap();
+        let version: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 4);
+        // Re-running migrations must be idempotent and not fail on duplicate columns
+        crate::db::migrations::run_migrations(&conn).unwrap();
+        let version2: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version2, 4);
+
+        let mut stmt = conn.prepare("PRAGMA table_info(persons)").unwrap();
+        let cols: std::collections::HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for col in [
+            "foreign_name1",
+            "foreign_name2",
+            "alias",
+            "current_residence",
+            "occupation",
+            "organization",
+            "job_title",
+            "highest_education",
+            "alma_mater",
+            "phone1",
+            "phone2",
+            "email1",
+            "email2",
+            "im_account1",
+            "im_account2",
+            "im_account3",
+            "social_url1",
+            "social_url2",
+            "blood_type",
+            "religion",
+            "notes",
+            "middle_name",
+            "life_photo_hashes",
+        ] {
+            assert!(cols.contains(col), "missing migrated column {}", col);
+        }
+        conn.execute(
+            "INSERT INTO persons (id, updated_at, device_id) VALUES ('p1', 1, 'dev')",
+            [],
+        )
+        .unwrap();
+        let notes: Option<String> = conn
+            .query_row("SELECT notes FROM persons WHERE id = 'p1'", [], |r| r.get(0))
+            .unwrap();
+        assert!(notes.is_none());
+        let life: String = conn
+            .query_row(
+                "SELECT life_photo_hashes FROM persons WHERE id = 'p1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(life, "[]");
+    }
+
+    #[test]
+    fn test_migration_v3_to_v4_upgrade_idempotent_and_columns() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("v3.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+             INSERT INTO schema_migrations (version, applied_at) VALUES (1, 0), (2, 0), (3, 0);
+             CREATE TABLE persons (
+                id TEXT PRIMARY KEY,
+                surname TEXT NOT NULL DEFAULT '',
+                given_name TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL,
+                device_id TEXT NOT NULL
+             );
+             INSERT INTO persons (id, surname, given_name, updated_at, device_id)
+             VALUES ('p1', '林', '德怀', 1, 'dev');",
+        )
+        .unwrap();
+        crate::db::migrations::run_migrations(&conn).unwrap();
+        let version: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 4);
+
+        let mut stmt = conn.prepare("PRAGMA table_info(persons)").unwrap();
+        let cols: std::collections::HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(cols.contains("middle_name"));
+        assert!(cols.contains("life_photo_hashes"));
+
+        let (middle, life): (Option<String>, String) = conn
+            .query_row(
+                "SELECT middle_name, life_photo_hashes FROM persons WHERE id = 'p1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(middle.is_none());
+        assert_eq!(life, "[]");
+
+        crate::db::migrations::run_migrations(&conn).unwrap();
+        let version2: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version2, 4);
+    }
+
+    fn write_test_png(dir: &TempDir, name: &str, tag: &str) -> std::path::PathBuf {
+        let path = dir.path().join(name);
+        let mut bytes = b"\x89PNG\r\n\x1a\nrootloom-photo-".to_vec();
+        bytes.extend_from_slice(tag.as_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn test_middle_name_crud_clear_full_name_and_fts_search() {
+        use serde_json::json;
+        let (_dir, db) = test_db();
+        let p = db
+            .create_person(create_input_with_extras(&[("middleName", "文")]))
+            .unwrap();
+        assert_eq!(p.middle_name.as_deref(), Some("文"));
+        assert_eq!(p.full_name(), "林文德怀");
+
+        let hits = db.search_persons("文", 10).unwrap();
+        assert!(hits.iter().any(|r| r.person.id == p.id));
+        let hits_full = db.search_persons("林文德怀", 10).unwrap();
+        assert!(hits_full.iter().any(|r| r.person.id == p.id));
+
+        let upd: UpdatePersonInput =
+            serde_json::from_value(json!({"id": p.id, "middleName": "仲"})).unwrap();
+        assert_eq!(upd.middle_name, Some(Some("仲".to_string())));
+        let updated = db.update_person(upd).unwrap();
+        assert_eq!(updated.middle_name.as_deref(), Some("仲"));
+        assert_eq!(updated.full_name(), "林仲德怀");
+        let hits2 = db.search_persons("仲", 10).unwrap();
+        assert!(hits2.iter().any(|r| r.person.id == p.id));
+
+        let cleared: UpdatePersonInput =
+            serde_json::from_value(json!({"id": p.id, "middleName": null})).unwrap();
+        assert_eq!(cleared.middle_name, Some(None));
+        let cleared_p = db.update_person(cleared).unwrap();
+        assert!(cleared_p.middle_name.is_none());
+        assert_eq!(cleared_p.full_name(), "林德怀");
+        let hits3 = db.search_persons("林仲德怀", 10).unwrap();
+        assert!(!hits3.iter().any(|r| r.person.id == p.id));
+
+        let conn = db.conn.lock().unwrap();
+        let changed: String = conn
+            .query_row(
+                "SELECT changed_fields FROM _sync_oplog
+                 WHERE entity_type = 'person' AND operation = 'update'
+                 ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(changed.contains("middleName"));
+    }
+
+    #[test]
+    fn test_life_photos_max_dedup_size_svg_atomic_and_removal() {
+        use crate::db::media::{LIFE_PHOTO_MAX_BYTES, MAX_LIFE_PHOTOS};
+        use serde_json::json;
+        assert_eq!(LIFE_PHOTO_MAX_BYTES, 5 * 1024 * 1024);
+        assert_eq!(MAX_LIFE_PHOTOS, 5);
+
+        let (dir, db) = test_db();
+        let p = db.create_person(create_input_with_extras(&[])).unwrap();
+        let photo_paths: Vec<String> = (1..=6)
+            .map(|i| {
+                write_test_png(&dir, &format!("photo{}.png", i), &i.to_string())
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect();
+
+        // Duplicate path in one batch is deduplicated
+        let upd: UpdatePersonInput = serde_json::from_value(json!({
+            "id": p.id,
+            "addedLifePhotoPaths": [photo_paths[0], photo_paths[1], photo_paths[0]]
+        }))
+        .unwrap();
+        let updated = db.update_person(upd).unwrap();
+        assert_eq!(updated.life_photo_hashes.len(), 2);
+        let h1 = updated.life_photo_hashes[0].clone();
+        let h2 = updated.life_photo_hashes[1].clone();
+        assert_ne!(h1, h2);
+        assert_eq!(h1.len(), 64);
+        let graph = db.load_graph().unwrap();
+        assert_eq!(graph.media_assets.len(), 2);
+        for asset in &graph.media_assets {
+            assert!(asset.linked_person_ids.contains(&p.id));
+        }
+
+        // Deduplicate provided hashes preserving order
+        let upd: UpdatePersonInput = serde_json::from_value(json!({
+            "id": p.id,
+            "lifePhotoHashes": [h2, h1, h2]
+        }))
+        .unwrap();
+        let deduped = db.update_person(upd).unwrap();
+        assert_eq!(deduped.life_photo_hashes, vec![h2.clone(), h1.clone()]);
+
+        // Grow to 5 photos
+        let upd: UpdatePersonInput = serde_json::from_value(json!({
+            "id": p.id,
+            "addedLifePhotoPaths": [photo_paths[2], photo_paths[3], photo_paths[4]]
+        }))
+        .unwrap();
+        let full = db.update_person(upd).unwrap();
+        assert_eq!(full.life_photo_hashes.len(), 5);
+        assert_eq!(db.load_graph().unwrap().media_assets.len(), 5);
+
+        // Sixth photo rejects atomically (no occupation change, no media stored)
+        let err = db
+            .update_person(
+                serde_json::from_value::<UpdatePersonInput>(json!({
+                    "id": p.id,
+                    "occupation": "不应写入",
+                    "addedLifePhotoPaths": [photo_paths[5]]
+                }))
+                .unwrap(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, crate::error::AppError::Validation(ref m) if m == "每位人物最多可保存 5 张生活照"));
+        let after = db.load_graph().unwrap();
+        assert_eq!(after.media_assets.len(), 5);
+        let after_p = after.persons.iter().find(|x| x.id == p.id).unwrap();
+        assert_eq!(after_p.life_photo_hashes.len(), 5);
+        assert!(after_p.occupation.is_none());
+
+        // Six explicit hashes and invalid hashes both reject
+        let six_hashes: Vec<String> = (0..6).map(|i| format!("{:064x}", i + 1)).collect();
+        let err = db
+            .update_person(
+                serde_json::from_value::<UpdatePersonInput>(json!({
+                    "id": p.id,
+                    "occupation": "不应写入",
+                    "lifePhotoHashes": six_hashes
+                }))
+                .unwrap(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, crate::error::AppError::Validation(_)));
+        let err = db
+            .update_person(
+                serde_json::from_value::<UpdatePersonInput>(json!({
+                    "id": p.id,
+                    "lifePhotoHashes": ["zz"]
+                }))
+                .unwrap(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, crate::error::AppError::Validation(_)));
+
+        // SVG rejection and >5 MB limit
+        let svg_path = dir.path().join("bad.svg");
+        std::fs::write(&svg_path, b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").unwrap();
+        let big_path = dir.path().join("big.png");
+        std::fs::write(&big_path, vec![0u8; (LIFE_PHOTO_MAX_BYTES as usize) + 1]).unwrap();
+        for bad in [&svg_path, &big_path] {
+            let err = db
+                .update_person(
+                    serde_json::from_value::<UpdatePersonInput>(json!({
+                        "id": p.id,
+                        "occupation": "不应写入",
+                        "addedLifePhotoPaths": [bad.to_string_lossy()]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap_err();
+            assert!(matches!(err, crate::error::AppError::Validation(_)));
+        }
+        assert!(crate::db::Database::preview_image_file(&big_path).is_err());
+        let preview = crate::db::Database::preview_image_file(std::path::Path::new(&photo_paths[0]))
+            .unwrap();
+        assert!(preview.starts_with("data:image/png;base64,"));
+
+        // Remove down to 2 then add [valid, svg] in one request -> atomic failure
+        let upd: UpdatePersonInput = serde_json::from_value(json!({
+            "id": p.id,
+            "lifePhotoHashes": [h2, h1]
+        }))
+        .unwrap();
+        assert_eq!(db.update_person(upd).unwrap().life_photo_hashes.len(), 2);
+        let err = db
+            .update_person(
+                serde_json::from_value::<UpdatePersonInput>(json!({
+                    "id": p.id,
+                    "occupation": "不应写入",
+                    "addedLifePhotoPaths": [photo_paths[5], svg_path.to_string_lossy()]
+                }))
+                .unwrap(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, crate::error::AppError::Validation(_)));
+        let after_atomic = db.load_graph().unwrap();
+        assert_eq!(after_atomic.media_assets.len(), 5);
+        let after_p2 = after_atomic.persons.iter().find(|x| x.id == p.id).unwrap();
+        assert_eq!(after_p2.life_photo_hashes.len(), 2);
+        assert!(after_p2.occupation.is_none());
+
+        // Removal clears list but keeps content-addressed assets
+        let removed = db
+            .update_person(
+                serde_json::from_value::<UpdatePersonInput>(json!({
+                    "id": p.id,
+                    "lifePhotoHashes": []
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(removed.life_photo_hashes.is_empty());
+        assert_eq!(db.load_graph().unwrap().media_assets.len(), 5);
+    }
+
+    #[test]
+    fn test_gedcom_and_gdz_middle_obje_roles_order_and_email_escape() {
+        use serde_json::json;
+        let (dir1, db1) = test_db();
+        let p = db1
+            .create_person(create_input_with_extras(&[
+                ("middleName", "文"),
+                ("email1", "user@example.com"),
+            ]))
+            .unwrap();
+        let avatar = write_test_png(&dir1, "avatar.png", "avatar");
+        let photo1 = write_test_png(&dir1, "life1.png", "life1");
+        let photo2 = write_test_png(&dir1, "life2.png", "life2");
+        let upd: UpdatePersonInput = serde_json::from_value(json!({
+            "id": p.id,
+            "avatarFilePath": avatar.to_string_lossy(),
+            "addedLifePhotoPaths": [
+                photo1.to_string_lossy(),
+                photo2.to_string_lossy()
+            ]
+        }))
+        .unwrap();
+        let updated = db1.update_person(upd).unwrap();
+        let avatar_hash = updated.avatar_asset_hash.clone().unwrap();
+        let life_hashes = updated.life_photo_hashes.clone();
+        assert_eq!(life_hashes.len(), 2);
+
+        let graph = db1.load_graph().unwrap();
+        let ged = crate::gedcom::serializer::export_gedcom(&graph);
+        for tag in ["_RL_MIDDLE", "_RL_MEDIA_ROLE", "_RL_MEDIA_ORDER"] {
+            assert!(
+                ged.contains(&format!("2 TAG {} https://rootloom.app/gedcom/{}", tag, tag)),
+                "missing SCHMA tag {}",
+                tag
+            );
+        }
+        assert!(ged.contains("1 _RL_EMAIL1 user@example.com"));
+        assert!(!ged.contains("user@@example.com"));
+        assert!(ged.contains("1 NAME 德怀 文 /林/"));
+        assert!(ged.contains("2 _RL_MIDDLE 文"));
+        assert!(ged.contains(&format!("1 FILE assets/{}.png", avatar_hash)));
+        assert!(ged.contains("2 FORM image/png"));
+        assert!(ged.contains("1 OBJE @O"));
+        assert!(!ged.contains("1 OBJE @@"));
+        assert!(ged.contains("2 _RL_MEDIA_ROLE avatar"));
+        assert!(ged.contains("2 _RL_MEDIA_ROLE life_photo"));
+        assert!(ged.contains("2 _RL_MEDIA_ORDER 0"));
+        assert!(ged.contains("2 _RL_MEDIA_ORDER 1"));
+
+        // Plain .ged roundtrip preserves middle name, avatar and life photo order
+        let (_dir2, db2) = test_db();
+        crate::gedcom::import_gedcom_into_db(&db2, &ged, true).unwrap();
+        let restored = db2.load_graph().unwrap();
+        let rp = &restored.persons[0];
+        assert_eq!(rp.middle_name.as_deref(), Some("文"));
+        assert_eq!(rp.given_name, "德怀");
+        assert_eq!(rp.full_name(), "林文德怀");
+        assert_eq!(rp.email1.as_deref(), Some("user@example.com"));
+        assert_eq!(rp.avatar_asset_hash.as_deref(), Some(avatar_hash.as_str()));
+        assert_eq!(rp.life_photo_hashes, life_hashes);
+
+        // .gdz roundtrip preserves all fields and links assets to the person
+        let gdz_path = dir1.path().join("phase2.gdz");
+        let exp = crate::gedcom::export_gdz_to_path(&db1, &gdz_path).unwrap();
+        assert_eq!(exp.media_imported, 3);
+        let (_dir3, db3) = test_db();
+        let imp = crate::gedcom::import_gdz_from_path(&db3, &gdz_path, true).unwrap();
+        assert_eq!(imp.media_imported, 3);
+        let restored3 = db3.load_graph().unwrap();
+        let rp3 = &restored3.persons[0];
+        assert_eq!(rp3.middle_name.as_deref(), Some("文"));
+        assert_eq!(rp3.given_name, "德怀");
+        assert_eq!(rp3.email1.as_deref(), Some("user@example.com"));
+        assert_eq!(rp3.avatar_asset_hash.as_deref(), Some(avatar_hash.as_str()));
+        assert_eq!(rp3.life_photo_hashes, life_hashes);
+        assert_eq!(restored3.media_assets.len(), 3);
+        for asset in &restored3.media_assets {
+            assert!(asset.linked_person_ids.contains(&rp3.id));
+        }
+    }
+
+    #[test]
+    fn test_update_person_input_json_three_state_deserialization() {
+        let missing: UpdatePersonInput = serde_json::from_value(serde_json::json!({
+            "id": "p1"
+        }))
+        .unwrap();
+        assert!(missing.foreign_name1.is_none());
+        assert!(missing.birth_place.is_none());
+        assert!(missing.notes.is_none());
+        assert!(missing.courtesy_name.is_none());
+        assert!(missing.avatar_asset_hash.is_none());
+
+        let cleared: UpdatePersonInput = serde_json::from_value(serde_json::json!({
+            "id": "p1",
+            "foreignName1": null,
+            "birthPlace": null,
+            "alias": null,
+            "bloodType": null,
+            "notes": null,
+            "courtesyName": null,
+            "avatarAssetHash": null
+        }))
+        .unwrap();
+        assert_eq!(cleared.foreign_name1, Some(None));
+        assert_eq!(cleared.birth_place, Some(None));
+        assert_eq!(cleared.alias, Some(None));
+        assert_eq!(cleared.blood_type, Some(None));
+        assert_eq!(cleared.notes, Some(None));
+        assert_eq!(cleared.courtesy_name, Some(None));
+        assert_eq!(cleared.avatar_asset_hash, Some(None));
+
+        let filled: UpdatePersonInput = serde_json::from_value(serde_json::json!({
+            "id": "p1",
+            "foreignName1": "Lin",
+            "birthPlace": "苏州",
+            "notes": "备注内容",
+            "phone2": "0512-1"
+        }))
+        .unwrap();
+        assert_eq!(filled.foreign_name1, Some(Some("Lin".to_string())));
+        assert_eq!(filled.birth_place, Some(Some("苏州".to_string())));
+        assert_eq!(filled.notes, Some(Some("备注内容".to_string())));
+        assert_eq!(filled.phone2, Some(Some("0512-1".to_string())));
+        assert!(filled.email1.is_none());
+    }
+
+    #[test]
+    fn test_person_all_21_fields_create_update_clear_and_sync_roundtrip() {
+        let (_dir, db) = test_db();
+        let created = db
+            .create_person(create_input_with_extras(&EXTRA_VALUES))
+            .unwrap();
+        let created_json = serde_json::to_value(&created).unwrap();
+        for (k, v) in EXTRA_VALUES {
+            assert_eq!(created_json[k], serde_json::json!(v), "field {}", k);
+        }
+
+        // Update all 21 fields
+        let updated_values: Vec<(&str, String)> = EXTRA_VALUES
+            .iter()
+            .map(|(k, v)| (*k, format!("更新-{}", v)))
+            .collect();
+        let mut upd_map = serde_json::Map::new();
+        upd_map.insert("id".to_string(), serde_json::json!(created.id));
+        for (k, v) in &updated_values {
+            upd_map.insert((*k).to_string(), serde_json::json!(v));
+        }
+        let upd: UpdatePersonInput =
+            serde_json::from_value(serde_json::Value::Object(upd_map)).unwrap();
+        let updated = db.update_person(upd).unwrap();
+        let updated_json = serde_json::to_value(&updated).unwrap();
+        for (k, v) in &updated_values {
+            assert_eq!(updated_json[*k], serde_json::json!(v), "field {}", k);
+        }
+
+        // Clear all 21 fields with explicit null
+        let mut clear_map = serde_json::Map::new();
+        clear_map.insert("id".to_string(), serde_json::json!(created.id));
+        for k in EXTRA_KEYS {
+            clear_map.insert(k.to_string(), serde_json::Value::Null);
+        }
+        let clear_input: UpdatePersonInput =
+            serde_json::from_value(serde_json::Value::Object(clear_map)).unwrap();
+        let cleared = db.update_person(clear_input).unwrap();
+        let cleared_json = serde_json::to_value(&cleared).unwrap();
+        for k in EXTRA_KEYS {
+            assert_eq!(cleared_json[k], serde_json::Value::Null, "cleared {}", k);
+        }
+
+        // Restore values then round-trip through apply_merged_sync_state
+        let mut upd_map2 = serde_json::Map::new();
+        upd_map2.insert("id".to_string(), serde_json::json!(created.id));
+        for (k, v) in &updated_values {
+            upd_map2.insert((*k).to_string(), serde_json::json!(v));
+        }
+        let upd2: UpdatePersonInput =
+            serde_json::from_value(serde_json::Value::Object(upd_map2)).unwrap();
+        db.update_person(upd2).unwrap();
+
+        let graph = db.load_graph().unwrap();
+        let snapshot = crate::db::repository::FullSyncSnapshot {
+            meta: graph.meta,
+            persons: graph.persons,
+            families: vec![],
+            family_children: vec![],
+            events: vec![],
+            media_assets: vec![],
+        };
+        let (_dir2, db2) = test_db();
+        db2.apply_merged_sync_state(&snapshot, &std::collections::BTreeMap::new())
+            .unwrap();
+        let restored = db2.load_graph().unwrap();
+        assert_eq!(restored.persons.len(), 1);
+        let restored_json = serde_json::to_value(&restored.persons[0]).unwrap();
+        for (k, v) in &updated_values {
+            assert_eq!(restored_json[*k], serde_json::json!(v), "sync {}", k);
+        }
+    }
+
+    #[test]
+    fn test_fts_and_like_search_special_characters() {
+        let (_dir, db) = test_db();
+        let p = db
+            .create_person(create_input_with_extras(&EXTRA_VALUES))
+            .unwrap();
+
+        for query in [
+            "a@b.com",
+            "+886-912",
+            "https://x.com/foo",
+            "wx_dehuai",
+            "苏州大学",
+            "佛教",
+        ] {
+            let hits = db.search_persons(query, 10).unwrap();
+            assert!(
+                hits.iter().any(|r| r.person.id == p.id),
+                "query {:?} did not match",
+                query
+            );
+        }
+
+        // Punctuation-only query exercises LIKE fallback over new fields
+        let like_hits = db.search_persons("@", 10).unwrap();
+        assert!(like_hits.iter().any(|r| r.person.id == p.id));
+        // FTS query builder must never emit raw unsafe punctuation syntax
+        let q = crate::db::build_fts_query("https://x.com/foo a@b.com +886-912 \"bad(");
+        assert!(q.contains("\"https\"*"));
+        assert!(q.contains("\"a\"*"));
+        assert!(q.contains("\"886\"*"));
+        assert!(!q.contains("://"));
+    }
+
+    #[test]
+    fn test_gedcom_21_fields_multiline_notes_and_no_duplicate_events() {
+        let (_dir1, db1) = test_db();
+        let input = create_input_with_extras(&EXTRA_VALUES);
+        let p = db1.create_person(input).unwrap();
+        db1.create_event(CreateEventInput {
+            person_id: Some(p.id.clone()),
+            family_id: None,
+            event_type: "career".to_string(),
+            title: "任教".to_string(),
+            event_date: Some(FlexDate::year_only(1950)),
+            place: Some("苏州".to_string()),
+            description: String::new(),
+            source_citation: None,
+        })
+        .unwrap();
+        let original = db1.load_graph().unwrap();
+        let ged = crate::gedcom::serializer::export_gedcom(&original);
+
+        for (tag, _) in EXTRA_GEDCOM_TAGS {
+            assert!(
+                ged.contains(&format!("2 TAG {} https://rootloom.app/gedcom/{}", tag, tag)),
+                "missing SCHMA tag {}",
+                tag
+            );
+            assert!(ged.contains(&format!(" {} ", tag)), "missing INDI tag {}", tag);
+        }
+        assert!(ged.contains("1 _RL_PERSON_NOTES 第一行备注\n2 CONT 第二行备注"));
+
+        let (_dir2, db2) = test_db();
+        let summary = crate::gedcom::import_gedcom_into_db(&db2, &ged, true).unwrap();
+        assert_eq!(summary.persons_imported, 1);
+        let restored = db2.load_graph().unwrap();
+        assert_eq!(restored.events.len(), 1, "no duplicate LifeEvents");
+        let rp = &restored.persons[0];
+        let rj = serde_json::to_value(rp).unwrap();
+        for (k, v) in EXTRA_VALUES {
+            assert_eq!(rj[k], serde_json::json!(v), "gedcom field {}", k);
+        }
+        assert!(rp.notes.as_deref().unwrap().contains('\n'));
+    }
+
+    fn snapshot_data_hash(parts: &[&[u8]]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        for part in parts {
+            hasher.update(part);
+            hasher.update(b"\n--rl-sep--\n");
+        }
+        hex::encode(hasher.finalize())
+    }
+
+    #[test]
+    fn test_pre_v4_snapshot_zip_restore_compatibility() {
+        let (dir1, db1) = test_db();
+        let p = db1
+            .create_person(create_input_with_extras(&EXTRA_VALUES))
+            .unwrap();
+        let zip_path = dir1.path().join("v3.rootloom.zip");
+        db1.export_snapshot_zip(&zip_path).unwrap();
+
+        let file = std::fs::File::open(&zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let name = entry.name().to_string();
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut buf).unwrap();
+            entries.push((name, buf));
+        }
+        let persons_idx = entries
+            .iter()
+            .position(|(n, _)| n == "data/persons.json")
+            .unwrap();
+        let mut persons: Vec<serde_json::Value> =
+            serde_json::from_slice(&entries[persons_idx].1).unwrap();
+        for person in &mut persons {
+            if let Some(obj) = person.as_object_mut() {
+                for k in EXTRA_KEYS {
+                    obj.remove(k);
+                }
+                obj.remove("middleName");
+                obj.remove("lifePhotoHashes");
+            }
+        }
+        let persons_v2 = serde_json::to_vec_pretty(&persons).unwrap();
+        entries[persons_idx].1 = persons_v2.clone();
+
+        let get = |name: &str| -> Vec<u8> {
+            entries
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, b)| b.clone())
+                .unwrap()
+        };
+        let meta = get("data/meta.json");
+        let families = get("data/families.json");
+        let fc = get("data/family_children.json");
+        let events = get("data/events.json");
+        let media = get("data/media_assets.json");
+        let hash = snapshot_data_hash(&[
+            &meta,
+            &persons_v2,
+            &families,
+            &fc,
+            &events,
+            &media,
+        ]);
+        let manifest_idx = entries
+            .iter()
+            .position(|(n, _)| n == "snapshot_manifest.json")
+            .unwrap();
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&entries[manifest_idx].1).unwrap();
+        manifest["dataSha256"] = serde_json::json!(hash);
+        entries[manifest_idx].1 = serde_json::to_vec_pretty(&manifest).unwrap();
+
+        let v2_zip = dir1.path().join("v2.rootloom.zip");
+        {
+            let out = std::fs::File::create(&v2_zip).unwrap();
+            let mut writer = zip::ZipWriter::new(out);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for (name, buf) in entries {
+                writer.start_file(name, opts).unwrap();
+                std::io::Write::write_all(&mut writer, &buf).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let (_dir2, db2) = test_db();
+        let imp = db2.restore_snapshot_zip(&v2_zip).unwrap();
+        assert_eq!(imp.person_count, 1);
+        let graph = db2.load_graph().unwrap();
+        let restored = &graph.persons[0];
+        assert_eq!(restored.id, p.id);
+        assert_eq!(restored.surname, "林");
+        let rj = serde_json::to_value(restored).unwrap();
+        for k in EXTRA_KEYS {
+            assert_eq!(rj[k], serde_json::Value::Null, "pre-v3 {}", k);
+        }
+        assert_eq!(rj["middleName"], serde_json::Value::Null);
+        assert_eq!(rj["lifePhotoHashes"], serde_json::json!([]));
+        assert_eq!(restored.full_name(), "林德怀");
+    }
+
+    #[test]
+    fn test_avatar_magic_bytes_validation_size_and_svg_rejection() {
+        use crate::db::media::{validate_image_bytes, AVATAR_MAX_BYTES};
+        assert_eq!(AVATAR_MAX_BYTES, 2 * 1024 * 1024);
+
+        assert_eq!(
+            validate_image_bytes(b"\x89PNG\r\n\x1a\nrest").unwrap(),
+            ("image/png", "png")
+        );
+        assert_eq!(
+            validate_image_bytes(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap(),
+            ("image/jpeg", "jpg")
+        );
+        assert_eq!(
+            validate_image_bytes(b"GIF89a....").unwrap(),
+            ("image/gif", "gif")
+        );
+        assert_eq!(
+            validate_image_bytes(b"RIFF1234WEBP....").unwrap(),
+            ("image/webp", "webp")
+        );
+        assert!(validate_image_bytes(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").is_err());
+        assert!(validate_image_bytes(b"not an image").is_err());
+
+        let dir = TempDir::new().unwrap();
+        let png_path = dir.path().join("avatar.png");
+        let png_bytes = b"\x89PNG\r\n\x1a\npreview-bytes";
+        std::fs::write(&png_path, png_bytes).unwrap();
+        let preview = crate::db::Database::preview_avatar_file(&png_path).unwrap();
+        assert!(preview.starts_with("data:image/png;base64,"));
+
+        let svg_path = dir.path().join("avatar.svg");
+        std::fs::write(&svg_path, b"<svg></svg>").unwrap();
+        assert!(crate::db::Database::preview_avatar_file(&svg_path).is_err());
+
+        let big_path = dir.path().join("big.png");
+        std::fs::write(
+            &big_path,
+            vec![0u8; (AVATAR_MAX_BYTES as usize) + 1],
+        )
+        .unwrap();
+        assert!(crate::db::Database::preview_avatar_file(&big_path).is_err());
+
+        // Oversized avatar must also fail update_person before touching DB state
+        let (_db_dir, db) = test_db();
+        let person = db
+            .create_person(create_input_with_extras(&[]))
+            .unwrap();
+        let err = db
+            .update_person(UpdatePersonInput {
+                id: person.id.clone(),
+                occupation: Some(Some("不应写入".to_string())),
+                avatar_file_path: Some(big_path.to_string_lossy().to_string()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(matches!(err, crate::error::AppError::Validation(_)));
+        let unchanged = db
+            .load_graph()
+            .unwrap()
+            .persons
+            .into_iter()
+            .find(|p| p.id == person.id)
+            .unwrap();
+        assert!(unchanged.avatar_asset_hash.is_none());
+        assert!(unchanged.occupation.is_none());
+    }
+
+    #[test]
+    fn test_avatar_atomic_update_shared_links_and_missing_asset() {
+        use crate::error::AppError;
+        let (dir, db) = test_db();
+        let p1 = db.create_person(create_input_with_extras(&[])).unwrap();
+        let p2 = db.create_person(create_input_with_extras(&[])).unwrap();
+
+        let avatar_path = dir.path().join("portrait.png");
+        let avatar_bytes = b"\x89PNG\r\n\x1a\nrootloom-avatar-png";
+        std::fs::write(&avatar_path, avatar_bytes).unwrap();
+        let path_str = avatar_path.to_string_lossy().to_string();
+
+        let updated1 = db
+            .update_person(UpdatePersonInput {
+                id: p1.id.clone(),
+                occupation: Some(Some("教师".to_string())),
+                avatar_file_path: Some(path_str.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(updated1.occupation.as_deref(), Some("教师"));
+        let hash = updated1.avatar_asset_hash.clone().unwrap();
+        assert_eq!(hash.len(), 64);
+
+        let graph1 = db.load_graph().unwrap();
+        assert_eq!(graph1.media_assets.len(), 1);
+        let first_asset = graph1.media_assets[0].clone();
+        assert_eq!(first_asset.sha256, hash);
+        assert!(first_asset.linked_person_ids.contains(&p1.id));
+        let first_filename = first_asset.filename.clone();
+
+        let preview = crate::db::Database::preview_avatar_file(&avatar_path).unwrap();
+        assert_eq!(db.get_media_data_url(&hash).unwrap(), preview);
+
+        // Attaching the same avatar to p2 preserves p1 link and existing filename
+        let updated2 = db
+            .update_person(UpdatePersonInput {
+                id: p2.id.clone(),
+                avatar_file_path: Some(path_str.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(updated2.avatar_asset_hash.as_deref(), Some(hash.as_str()));
+        let graph2 = db.load_graph().unwrap();
+        assert_eq!(graph2.media_assets.len(), 1);
+        let asset = &graph2.media_assets[0];
+        assert_eq!(asset.filename, first_filename);
+        assert!(asset.linked_person_ids.contains(&p1.id));
+        assert!(asset.linked_person_ids.contains(&p2.id));
+
+        // Removing p1's avatar keeps the shared asset and p2's avatar intact
+        let removed = db
+            .update_person(UpdatePersonInput {
+                id: p1.id.clone(),
+                avatar_asset_hash: Some(None),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(removed.avatar_asset_hash.is_none());
+        let graph3 = db.load_graph().unwrap();
+        let p2_after = graph3
+            .persons
+            .iter()
+            .find(|p| p.id == p2.id)
+            .unwrap();
+        assert_eq!(p2_after.avatar_asset_hash.as_deref(), Some(hash.as_str()));
+        assert_eq!(graph3.media_assets.len(), 1);
+        assert!(graph3.media_assets[0].linked_person_ids.contains(&p1.id));
+        assert!(db.get_media_data_url(&hash).is_ok());
+
+        // Missing asset / invalid hash / non-image mime are graceful errors
+        let missing = "0".repeat(64);
+        assert!(matches!(
+            db.get_media_data_url(&missing),
+            Err(AppError::NotFound(_))
+        ));
+        assert!(matches!(
+            db.get_media_data_url("not-a-hash"),
+            Err(AppError::Validation(_))
+        ));
+
+        let disk_path = db.assets_dir().join(format!("{}.png", hash));
+        std::fs::remove_file(&disk_path).unwrap();
+        assert!(matches!(
+            db.get_media_data_url(&hash),
+            Err(AppError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn test_sync_merge_pre_v3_base_conflicts_and_labels() {
+        use crate::sync::merge::{field_label_cn, merge_json_entity};
+        use serde_json::json;
+
+        // Pre-v3 base lacks new keys; merge must treat missing base keys as Null
+        let base = json!({
+            "id": "p1", "surname": "林", "givenName": "德怀",
+            "updatedAt": 100, "deviceId": "devA"
+        });
+        let local = json!({
+            "id": "p1", "surname": "林", "givenName": "德怀",
+            "occupation": "教师", "updatedAt": 200, "deviceId": "devA"
+        });
+        let remote = json!({
+            "id": "p1", "surname": "林", "givenName": "德怀",
+            "alias": "阿德", "updatedAt": 220, "deviceId": "devB"
+        });
+        let merged = merge_json_entity("person", "p1", "林德怀", Some(&base), &local, &remote, &[]);
+        assert!(merged.conflicts.is_empty());
+        assert_eq!(merged.merged["occupation"], "教师");
+        assert_eq!(merged.merged["alias"], "阿德");
+        assert_eq!(merged.merged["updatedAt"], 220);
+
+        // Concurrent edits to a new field produce a conflict with Chinese label
+        let local2 = json!({
+            "id": "p1", "surname": "林", "givenName": "德怀",
+            "occupation": "医师", "updatedAt": 300, "deviceId": "devA"
+        });
+        let remote2 = json!({
+            "id": "p1", "surname": "林", "givenName": "德怀",
+            "occupation": "教师", "updatedAt": 320, "deviceId": "devB"
+        });
+        let conflict = merge_json_entity("person", "p1", "林德怀", Some(&base), &local2, &remote2, &[]);
+        assert_eq!(conflict.conflicts.len(), 1);
+        assert_eq!(conflict.conflicts[0].field_name, "occupation");
+        assert_eq!(conflict.conflicts[0].field_label, "职业");
+        assert_eq!(conflict.conflicts[0].recommended, "remote");
+
+        // Every Person field must have a real Simplified Chinese label
+        let all_person_fields = [
+            "id", "surname", "middleName", "givenName", "courtesyName", "artName", "gender",
+            "generationNum", "generationChar", "branchName", "birthDate", "deathDate",
+            "isLiving", "birthPlace", "burialPlace", "avatarAssetHash", "lifePhotoHashes",
+            "foreignName1", "foreignName2", "alias", "currentResidence", "occupation",
+            "organization", "jobTitle", "highestEducation", "almaMater", "phone1",
+            "phone2", "email1", "email2", "imAccount1", "imAccount2", "imAccount3",
+            "socialUrl1", "socialUrl2", "bloodType", "religion", "notes",
+            "bioMarkdown", "customFields", "updatedAt", "deletedAt", "deviceId",
+        ];
+        for field in all_person_fields {
+            assert_ne!(field_label_cn(field), "字段", "missing label for {}", field);
+        }
+        assert_eq!(field_label_cn("middleName"), "中间名");
+        assert_eq!(field_label_cn("lifePhotoHashes"), "生活照");
     }
 }

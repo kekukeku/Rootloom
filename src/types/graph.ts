@@ -28,12 +28,18 @@ export interface FilterState {
   livingStatus: "ALL" | "LIVING" | "DECEASED";
 }
 
+export interface NodePoint {
+  x: number;
+  y: number;
+}
+
 export interface LayoutOptions {
   focalPersonId: string | null;
   treeMode: TreeMode;
   ancestorDepth: number;
   descendantDepth: number;
   collapsedNodeIds: ReadonlySet<string>;
+  manualPositions?: Readonly<Record<string, NodePoint>>;
 }
 
 export interface LayoutNode {
@@ -86,6 +92,7 @@ export interface LayoutResult {
   edges: LayoutEdge[];
   bounds: LayoutBounds;
   focalNodeId: string | null;
+  autoPositions?: Record<string, NodePoint>;
 }
 
 export interface ViewportTransform {

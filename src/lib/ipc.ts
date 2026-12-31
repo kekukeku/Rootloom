@@ -35,6 +35,9 @@ import type {
   UpdatePersonInput,
   ValidationReport,
 } from "../types/ipc";
+import { getBrowserIpc, isBrowserRuntime } from "./browserTransport";
+
+export const isBrowserMode = isBrowserRuntime();
 
 function isAppErrorPayload(err: unknown): err is AppErrorPayload {
   return (
@@ -59,7 +62,7 @@ export function formatIpcError(err: unknown): string {
   return "发生未知错误，请重试";
 }
 
-export const ipc = {
+const desktopIpc = {
   loadGraph: () => invoke<GenealogyGraph>("load_graph"),
   getMeta: () => invoke<GenealogyMeta>("get_meta"),
   updateMeta: (input: UpdateMetaInput) =>
@@ -76,6 +79,12 @@ export const ipc = {
     invoke<void>("soft_delete_person", { id }),
   searchPersons: (query: string, limit = 24) =>
     invoke<SearchPersonResult[]>("search_persons", { query, limit }),
+  previewAvatarFile: (filePath: string) =>
+    invoke<string>("preview_avatar_file", { filePath }),
+  previewImageFile: (filePath: string) =>
+    invoke<string>("preview_image_file", { filePath }),
+  getMediaDataUrl: (sha256: string) =>
+    invoke<string>("get_media_data_url", { sha256 }),
 
   createFamily: (input: CreateFamilyInput) =>
     invoke<Family>("create_family", { input }),
@@ -136,3 +145,117 @@ export const ipc = {
   pollGithubDeviceFlow: (clientId: string, deviceCode: string) =>
     invoke<string>("poll_github_device_flow", { clientId, deviceCode }),
 };
+
+export const ipc = isBrowserMode ? getBrowserIpc() : desktopIpc;
+
+const AVATAR_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+const PHOTO_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+
+interface MediaCache {
+  entries: Map<string, string>;
+  missing: Set<string>;
+  inflight: Map<string, Promise<string>>;
+  totalBytes: number;
+  maxBytes: number;
+  generation: number;
+}
+
+function createMediaCache(maxBytes: number): MediaCache {
+  return {
+    entries: new Map(),
+    missing: new Set(),
+    inflight: new Map(),
+    totalBytes: 0,
+    maxBytes,
+    generation: 0,
+  };
+}
+
+const avatarCache = createMediaCache(AVATAR_CACHE_MAX_BYTES);
+const photoCache = createMediaCache(PHOTO_CACHE_MAX_BYTES);
+
+function dataUrlBytes(value: string): number {
+  return value.length;
+}
+
+function cacheGet(cache: MediaCache, sha256: string): string | undefined {
+  const value = cache.entries.get(sha256);
+  if (value === undefined) return undefined;
+  cache.entries.delete(sha256);
+  cache.entries.set(sha256, value);
+  return value;
+}
+
+function cacheSet(cache: MediaCache, sha256: string, value: string): void {
+  const existing = cache.entries.get(sha256);
+  if (existing !== undefined) {
+    cache.entries.delete(sha256);
+    cache.totalBytes -= dataUrlBytes(existing);
+  }
+  cache.missing.delete(sha256);
+  cache.entries.set(sha256, value);
+  cache.totalBytes += dataUrlBytes(value);
+  while (cache.totalBytes > cache.maxBytes && cache.entries.size > 0) {
+    const oldest = cache.entries.keys().next().value;
+    if (oldest === undefined) break;
+    const oldValue = cache.entries.get(oldest) ?? "";
+    cache.entries.delete(oldest);
+    cache.totalBytes -= dataUrlBytes(oldValue);
+  }
+}
+
+async function loadMediaDataUrl(
+  cache: MediaCache,
+  sha256: string
+): Promise<string> {
+  if (cache.missing.has(sha256)) {
+    throw new Error("媒体资源不可用");
+  }
+  const cached = cacheGet(cache, sha256);
+  if (cached !== undefined) return cached;
+  const pending = cache.inflight.get(sha256);
+  if (pending) return pending;
+
+  const generation = cache.generation;
+  const request = ipc
+    .getMediaDataUrl(sha256)
+    .then((dataUrl) => {
+      if (cache.inflight.get(sha256) === request) {
+        cache.inflight.delete(sha256);
+      }
+      if (cache.generation === generation) {
+        cacheSet(cache, sha256, dataUrl);
+      }
+      return dataUrl;
+    })
+    .catch((err) => {
+      if (cache.inflight.get(sha256) === request) {
+        cache.inflight.delete(sha256);
+      }
+      if (cache.generation === generation) {
+        cache.missing.add(sha256);
+      }
+      throw err;
+    });
+  cache.inflight.set(sha256, request);
+  return request;
+}
+
+export function clearAvatarCache() {
+  for (const cache of [avatarCache, photoCache]) {
+    cache.entries.clear();
+    cache.missing.clear();
+    cache.inflight.clear();
+    cache.totalBytes = 0;
+    cache.generation += 1;
+  }
+}
+
+
+export function getAvatarDataUrl(sha256: string): Promise<string> {
+  return loadMediaDataUrl(avatarCache, sha256);
+}
+
+export function getLifePhotoDataUrl(sha256: string): Promise<string> {
+  return loadMediaDataUrl(photoCache, sha256);
+}

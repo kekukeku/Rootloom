@@ -139,6 +139,35 @@ CREATE TABLE IF NOT EXISTS sync_base_state (
 );
 "#;
 
+const MIGRATION_V3: &str = r#"
+ALTER TABLE persons ADD COLUMN foreign_name1 TEXT;
+ALTER TABLE persons ADD COLUMN foreign_name2 TEXT;
+ALTER TABLE persons ADD COLUMN alias TEXT;
+ALTER TABLE persons ADD COLUMN current_residence TEXT;
+ALTER TABLE persons ADD COLUMN occupation TEXT;
+ALTER TABLE persons ADD COLUMN organization TEXT;
+ALTER TABLE persons ADD COLUMN job_title TEXT;
+ALTER TABLE persons ADD COLUMN highest_education TEXT;
+ALTER TABLE persons ADD COLUMN alma_mater TEXT;
+ALTER TABLE persons ADD COLUMN phone1 TEXT;
+ALTER TABLE persons ADD COLUMN phone2 TEXT;
+ALTER TABLE persons ADD COLUMN email1 TEXT;
+ALTER TABLE persons ADD COLUMN email2 TEXT;
+ALTER TABLE persons ADD COLUMN im_account1 TEXT;
+ALTER TABLE persons ADD COLUMN im_account2 TEXT;
+ALTER TABLE persons ADD COLUMN im_account3 TEXT;
+ALTER TABLE persons ADD COLUMN social_url1 TEXT;
+ALTER TABLE persons ADD COLUMN social_url2 TEXT;
+ALTER TABLE persons ADD COLUMN blood_type TEXT;
+ALTER TABLE persons ADD COLUMN religion TEXT;
+ALTER TABLE persons ADD COLUMN notes TEXT;
+"#;
+
+const MIGRATION_V4: &str = r#"
+ALTER TABLE persons ADD COLUMN middle_name TEXT;
+ALTER TABLE persons ADD COLUMN life_photo_hashes TEXT NOT NULL DEFAULT '[]';
+"#;
+
 pub fn run_migrations(conn: &Connection) -> AppResult<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -170,6 +199,28 @@ pub fn run_migrations(conn: &Connection) -> AppResult<()> {
         let now_us = chrono::Utc::now().timestamp_micros();
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+            [now_us],
+        )?;
+        tx.commit()?;
+    }
+
+    if current_version < 3 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_V3)?;
+        let now_us = chrono::Utc::now().timestamp_micros();
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
+            [now_us],
+        )?;
+        tx.commit()?;
+    }
+
+    if current_version < 4 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_V4)?;
+        let now_us = chrono::Utc::now().timestamp_micros();
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (4, ?1)",
             [now_us],
         )?;
         tx.commit()?;

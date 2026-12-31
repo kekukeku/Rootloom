@@ -25,7 +25,9 @@ rustc-ice-*.txt
 
 # Frontend & Tauri
 node_modules
+.pnpm-store
 dist
+dist-web
 .DS_Store
 .env
 .env.local

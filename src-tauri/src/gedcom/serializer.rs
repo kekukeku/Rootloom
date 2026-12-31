@@ -4,7 +4,11 @@ use std::fmt::Write;
 use crate::models::{CalendarKind, DatePrecision, FlexDate, Gender, GenealogyGraph};
 
 fn escape_gedcom(value: &str) -> String {
-    value.replace('@', "@@")
+    if value.starts_with('@') {
+        format!("@{}", value)
+    } else {
+        value.to_string()
+    }
 }
 
 fn write_line(out: &mut String, level: usize, tag: &str, value: &str) {
@@ -16,13 +20,26 @@ fn write_line(out: &mut String, level: usize, tag: &str, value: &str) {
     }
 }
 
+fn write_pointer_line(out: &mut String, level: usize, tag: &str, xref: &str) {
+    let _ = writeln!(out, "{} {} {}", level, tag, xref);
+}
+
 fn write_multiline(out: &mut String, level: usize, tag: &str, text: &str) {
-    let mut lines = text.split('\n');
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines = normalized.split('\n');
     let first = lines.next().unwrap_or("");
     write_line(out, level, tag, first);
     for cont in lines {
         write_line(out, level + 1, "CONT", cont);
     }
+}
+
+fn sanitize_single_line(value: &str) -> String {
+    value
+        .replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .to_string()
 }
 
 fn month_abbr(m: u8) -> &'static str {
@@ -121,7 +138,31 @@ pub fn export_gedcom(graph: &GenealogyGraph) -> String {
         "_RL_EVENT_TYPE",
         "_RL_PERSON_XREF",
         "_RL_AVATAR_SHA256",
+        "_RL_MIDDLE",
+        "_RL_MEDIA_ROLE",
+        "_RL_MEDIA_ORDER",
         "_RL_CUSTOM",
+        "_RL_FOREIGN_NAME1",
+        "_RL_FOREIGN_NAME2",
+        "_RL_ALIAS",
+        "_RL_RESIDENCE",
+        "_RL_OCCUPATION",
+        "_RL_ORG",
+        "_RL_JOB_TITLE",
+        "_RL_EDUCATION",
+        "_RL_ALMA_MATER",
+        "_RL_PHONE1",
+        "_RL_PHONE2",
+        "_RL_EMAIL1",
+        "_RL_EMAIL2",
+        "_RL_IM1",
+        "_RL_IM2",
+        "_RL_IM3",
+        "_RL_SOCIAL_URL1",
+        "_RL_SOCIAL_URL2",
+        "_RL_BLOOD_TYPE",
+        "_RL_RELIGION",
+        "_RL_PERSON_NOTES",
     ] {
         write_line(
             &mut out,
@@ -164,6 +205,11 @@ pub fn export_gedcom(graph: &GenealogyGraph) -> String {
         family_xref.insert(f.id.as_str(), format!("@F{}@", idx + 1));
     }
 
+    let mut media_xref: HashMap<&str, String> = HashMap::new();
+    for (idx, m) in graph.media_assets.iter().enumerate() {
+        media_xref.insert(m.sha256.as_str(), format!("@O{}@", idx + 1));
+    }
+
     // Group events by person / family
     let mut person_events: HashMap<&str, Vec<_>> = HashMap::new();
     let mut family_events: HashMap<&str, Vec<_>> = HashMap::new();
@@ -186,17 +232,29 @@ pub fn export_gedcom(graph: &GenealogyGraph) -> String {
         let xref = &person_xref[p.id.as_str()];
         let _ = writeln!(out, "0 {} INDI", xref);
         write_line(&mut out, 1, "_RL_ID", &p.id);
+        let middle = p
+            .middle_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let name_value = match middle {
+            Some(m) => format!("{} {} /{}/", p.given_name, m, p.surname),
+            None => format!("{} /{}/", p.given_name, p.surname),
+        };
         write_line(
             &mut out,
             1,
             "NAME",
-            &format!("{} /{}/", p.given_name, p.surname),
+            &name_value,
         );
         if !p.given_name.is_empty() {
             write_line(&mut out, 2, "GIVN", &p.given_name);
         }
         if !p.surname.is_empty() {
             write_line(&mut out, 2, "SURN", &p.surname);
+        }
+        if let Some(m) = middle {
+            write_line(&mut out, 2, "_RL_MIDDLE", m);
         }
         if let Some(ref c) = p.courtesy_name {
             write_line(&mut out, 2, "NICK", c);
@@ -244,6 +302,142 @@ pub fn export_gedcom(graph: &GenealogyGraph) -> String {
         }
         if let Some(ref hash) = p.avatar_asset_hash {
             write_line(&mut out, 1, "_RL_AVATAR_SHA256", hash);
+            if let Some(xref) = media_xref.get(hash.as_str()) {
+                write_pointer_line(&mut out, 1, "OBJE", xref);
+                write_line(&mut out, 2, "_RL_MEDIA_ROLE", "avatar");
+            }
+        }
+        for (idx, hash) in p.life_photo_hashes.iter().enumerate() {
+            if let Some(xref) = media_xref.get(hash.as_str()) {
+                write_pointer_line(&mut out, 1, "OBJE", xref);
+                write_line(&mut out, 2, "_RL_MEDIA_ROLE", "life_photo");
+                write_line(&mut out, 2, "_RL_MEDIA_ORDER", &idx.to_string());
+            }
+        }
+        if let Some(ref v) = p.foreign_name1 {
+            let cleaned = sanitize_single_line(v);
+            if !cleaned.is_empty() {
+                write_line(&mut out, 1, "_RL_FOREIGN_NAME1", &cleaned);
+            }
+        }
+        if let Some(ref v) = p.foreign_name2 {
+            let cleaned = sanitize_single_line(v);
+            if !cleaned.is_empty() {
+                write_line(&mut out, 1, "_RL_FOREIGN_NAME2", &cleaned);
+            }
+        }
+        if let Some(ref v) = p.alias {
+            let cleaned = sanitize_single_line(v);
+            if !cleaned.is_empty() {
+                write_line(&mut out, 1, "_RL_ALIAS", &cleaned);
+            }
+        }
+        if let Some(ref v) = p.current_residence {
+            let cleaned = sanitize_single_line(v);
+            if !cleaned.is_empty() {
+                write_line(&mut out, 1, "_RL_RESIDENCE", &cleaned);
+            }
+        }
+        if let Some(ref v) = p.occupation {
+            let cleaned = sanitize_single_line(v);
+            if !cleaned.is_empty() {
+                write_line(&mut out, 1, "_RL_OCCUPATION", &cleaned);
+            }
+        }
+        if let Some(ref v) = p.organization {
+            let cleaned = sanitize_single_line(v);
+            if !cleaned.is_empty() {
+                write_line(&mut out, 1, "_RL_ORG", &cleaned);
+            }
+        }
+        if let Some(ref v) = p.job_title {
+            let cleaned = sanitize_single_line(v);
+            if !cleaned.is_empty() {
+                write_line(&mut out, 1, "_RL_JOB_TITLE", &cleaned);
+            }
+        }
+        if let Some(ref v) = p.highest_education {
+            let cleaned = sanitize_single_line(v);
+            if !cleaned.is_empty() {
+                write_line(&mut out, 1, "_RL_EDUCATION", &cleaned);
+            }
+        }
+        if let Some(ref v) = p.alma_mater {
+            let cleaned = sanitize_single_line(v);
+            if !cleaned.is_empty() {
+                write_line(&mut out, 1, "_RL_ALMA_MATER", &cleaned);
+            }
+        }
+        if let Some(ref v) = p.phone1 {
+            let cleaned = sanitize_single_line(v);
+            if !cleaned.is_empty() {
+                write_line(&mut out, 1, "_RL_PHONE1", &cleaned);
+            }
+        }
+        if let Some(ref v) = p.phone2 {
+            let cleaned = sanitize_single_line(v);
+            if !cleaned.is_empty() {
+                write_line(&mut out, 1, "_RL_PHONE2", &cleaned);
+            }
+        }
+        if let Some(ref v) = p.email1 {
+            let cleaned = sanitize_single_line(v);
+            if !cleaned.is_empty() {
+                write_line(&mut out, 1, "_RL_EMAIL1", &cleaned);
+            }
+        }
+        if let Some(ref v) = p.email2 {
+            let cleaned = sanitize_single_line(v);
+            if !cleaned.is_empty() {
+                write_line(&mut out, 1, "_RL_EMAIL2", &cleaned);
+            }
+        }
+        if let Some(ref v) = p.im_account1 {
+            let cleaned = sanitize_single_line(v);
+            if !cleaned.is_empty() {
+                write_line(&mut out, 1, "_RL_IM1", &cleaned);
+            }
+        }
+        if let Some(ref v) = p.im_account2 {
+            let cleaned = sanitize_single_line(v);
+            if !cleaned.is_empty() {
+                write_line(&mut out, 1, "_RL_IM2", &cleaned);
+            }
+        }
+        if let Some(ref v) = p.im_account3 {
+            let cleaned = sanitize_single_line(v);
+            if !cleaned.is_empty() {
+                write_line(&mut out, 1, "_RL_IM3", &cleaned);
+            }
+        }
+        if let Some(ref v) = p.social_url1 {
+            let cleaned = sanitize_single_line(v);
+            if !cleaned.is_empty() {
+                write_line(&mut out, 1, "_RL_SOCIAL_URL1", &cleaned);
+            }
+        }
+        if let Some(ref v) = p.social_url2 {
+            let cleaned = sanitize_single_line(v);
+            if !cleaned.is_empty() {
+                write_line(&mut out, 1, "_RL_SOCIAL_URL2", &cleaned);
+            }
+        }
+        if let Some(ref v) = p.blood_type {
+            let cleaned = sanitize_single_line(v);
+            if !cleaned.is_empty() {
+                write_line(&mut out, 1, "_RL_BLOOD_TYPE", &cleaned);
+            }
+        }
+        if let Some(ref v) = p.religion {
+            let cleaned = sanitize_single_line(v);
+            if !cleaned.is_empty() {
+                write_line(&mut out, 1, "_RL_RELIGION", &cleaned);
+            }
+        }
+        if let Some(ref v) = p.notes {
+            if !v.is_empty() {
+                write_multiline(&mut out, 1, "_RL_PERSON_NOTES", v);
+            }
         }
         if !p.bio_markdown.is_empty() {
             write_multiline(&mut out, 1, "NOTE", &p.bio_markdown);
@@ -285,12 +479,12 @@ pub fn export_gedcom(graph: &GenealogyGraph) -> String {
         write_line(&mut out, 1, "_RL_ID", &f.id);
         if let Some(ref p1) = f.partner1_id {
             if let Some(x) = person_xref.get(p1.as_str()) {
-                write_line(&mut out, 1, "HUSB", x);
+                write_pointer_line(&mut out, 1, "HUSB", x);
             }
         }
         if let Some(ref p2) = f.partner2_id {
             if let Some(x) = person_xref.get(p2.as_str()) {
-                write_line(&mut out, 1, "WIFE", x);
+                write_pointer_line(&mut out, 1, "WIFE", x);
             }
         }
         write_line(&mut out, 1, "_RL_UNION", f.union_type.as_str());
@@ -319,7 +513,7 @@ pub fn export_gedcom(graph: &GenealogyGraph) -> String {
         children.sort_by_key(|fc| fc.birth_order);
         for fc in children {
             if let Some(cx) = person_xref.get(fc.child_id.as_str()) {
-                write_line(&mut out, 1, "CHIL", cx);
+                write_pointer_line(&mut out, 1, "CHIL", cx);
                 write_line(&mut out, 2, "_RL_REL", fc.relation_type.as_str());
                 write_line(&mut out, 2, "_RL_ORDER", &fc.birth_order.to_string());
             }
@@ -332,7 +526,7 @@ pub fn export_gedcom(graph: &GenealogyGraph) -> String {
                 write_line(&mut out, 2, "_RL_EVENT_TYPE", &ev.event_type);
                 if let Some(ref pid) = ev.person_id {
                     if let Some(px) = person_xref.get(pid.as_str()) {
-                        write_line(&mut out, 2, "_RL_PERSON_XREF", px);
+                        write_pointer_line(&mut out, 2, "_RL_PERSON_XREF", px);
                     }
                 }
                 if let Some(ref d) = ev.event_date {

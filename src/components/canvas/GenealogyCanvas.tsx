@@ -1,9 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { ViewportTransform } from "../../types/graph";
-import { computeDagLayout } from "../../canvas/layout/dagLayout";
+import {
+  createIncrementalLayoutUpdater,
+} from "../../canvas/layout/dagLayout";
 import { TreeRenderer } from "../../canvas/renderers/TreeRenderer";
-import { useGenealogyStore } from "../../store/useGenealogyStore";
+import { getAvatarDataUrl } from "../../lib/ipc";
+import {
+  makeViewKey,
+  useGenealogyStore,
+} from "../../store/useGenealogyStore";
 import { useUiStore } from "../../store/useUiStore";
 import { CanvasControls } from "./CanvasControls";
 import { Minimap } from "./Minimap";
@@ -15,12 +21,18 @@ export function GenealogyCanvas() {
   const collapsedNodeIds = useGenealogyStore((s) => s.collapsedNodeIds);
   const pendingFitToken = useGenealogyStore((s) => s.pendingFitToken);
   const pendingCenterId = useGenealogyStore((s) => s.pendingCenterId);
+  const manualPositionsByView = useGenealogyStore(
+    (s) => s.manualPositionsByView
+  );
 
   const selectPerson = useGenealogyStore((s) => s.selectPerson);
   const setFocalPerson = useGenealogyStore((s) => s.setFocalPerson);
   const addQuickRelation = useGenealogyStore((s) => s.addQuickRelation);
   const toggleCollapse = useGenealogyStore((s) => s.toggleCollapse);
   const clearPendingCenter = useGenealogyStore((s) => s.clearPendingCenter);
+  const clearManualPositions = useGenealogyStore(
+    (s) => s.clearManualPositions
+  );
 
   const treeMode = useUiStore((s) => s.treeMode);
   const ancestorDepth = useUiStore((s) => s.ancestorDepth);
@@ -32,17 +44,43 @@ export function GenealogyCanvas() {
   const rendererRef = useRef<TreeRenderer | null>(null);
   const [viewport, setViewport] = useState<ViewportTransform>({ x: 0, y: 0, k: 1 });
   const [containerSize, setContainerSize] = useState({ width: 1200, height: 800 });
+  const [avatarUrls, setAvatarUrls] = useState<Record<string, string>>({});
 
-  const layout = useMemo(() => {
+  const viewKey = makeViewKey(focalPersonId, treeMode);
+  const viewManualPositions = manualPositionsByView[viewKey];
+  const EMPTY_MANUAL: Record<string, { x: number; y: number }> = {};
+
+  const layoutUpdater = useMemo(() => {
     if (!graph) return null;
-    return computeDagLayout(graph, {
+    return createIncrementalLayoutUpdater(graph, {
       focalPersonId,
       treeMode,
       ancestorDepth,
       descendantDepth,
       collapsedNodeIds,
     });
-  }, [graph, focalPersonId, treeMode, ancestorDepth, descendantDepth, collapsedNodeIds]);
+  }, [
+    graph,
+    focalPersonId,
+    treeMode,
+    ancestorDepth,
+    descendantDepth,
+    collapsedNodeIds,
+  ]);
+
+  const layout = useMemo(() => {
+    if (!layoutUpdater) return null;
+    return layoutUpdater.buildLayout(viewManualPositions);
+  }, [layoutUpdater, viewManualPositions]);
+
+  const manualPersonIds = useMemo(
+    () => new Set(Object.keys(viewManualPositions ?? EMPTY_MANUAL)),
+    [viewManualPositions]
+  );
+
+  const hasManualPositions = Object.keys(
+    viewManualPositions ?? EMPTY_MANUAL
+  ).length > 0;
 
   const hasActiveFilter =
     filters.branch !== null ||
@@ -74,6 +112,15 @@ export function GenealogyCanvas() {
       },
       onToggleCollapse: (personId) => useGenealogyStore.getState().toggleCollapse(personId),
       onViewportChange: (t) => setViewport(t),
+      onMovePerson: (personId, pos) => {
+        const state = useGenealogyStore.getState();
+        const uiState = useUiStore.getState();
+        state.setManualPosition(
+          makeViewKey(state.focalPersonId, uiState.treeMode),
+          personId,
+          pos
+        );
+      },
     });
     rendererRef.current = renderer;
 
@@ -84,14 +131,55 @@ export function GenealogyCanvas() {
   }, []);
 
   useEffect(() => {
-    if (!rendererRef.current || !layout) return;
+    if (!layout) return;
+    const hashes = Array.from(
+      new Set(
+        layout.nodes
+          .map((n) => n.person.avatarAssetHash)
+          .filter((hash): hash is string => Boolean(hash))
+      )
+    );
+    if (hashes.length === 0) return;
+    let cancelled = false;
+    for (const hash of hashes) {
+      getAvatarDataUrl(hash)
+        .then((url) => {
+          if (cancelled) return;
+          setAvatarUrls((prev) =>
+            prev[hash] === url ? prev : { ...prev, [hash]: url }
+          );
+        })
+        .catch(() => {
+          // Leave unresolved avatars as seal initials.
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [layout]);
+
+  useEffect(() => {
+    if (!rendererRef.current || !layout || !graph) return;
     rendererRef.current.render({
+      graph,
       layout,
       selectedPersonId,
       filters,
       hasActiveFilter,
+      avatarUrls,
+      manualPersonIds,
+      layoutUpdater: layoutUpdater ?? undefined,
     });
-  }, [layout, selectedPersonId, filters, hasActiveFilter]);
+  }, [
+    graph,
+    layout,
+    selectedPersonId,
+    filters,
+    hasActiveFilter,
+    avatarUrls,
+    manualPersonIds,
+    layoutUpdater,
+  ]);
 
   useEffect(() => {
     if (!rendererRef.current || !layout || layout.nodes.length === 0) return;
@@ -117,6 +205,10 @@ export function GenealogyCanvas() {
       rendererRef.current?.centerOnPerson(layout.focalNodeId, 0.98, true);
     }
   }, [layout?.focalNodeId]);
+
+  const handleResetLayout = useCallback(() => {
+    rendererRef.current?.animateResetToAuto(() => clearManualPositions(viewKey));
+  }, [clearManualPositions, viewKey]);
 
   const handleZoomIn = useCallback(() => rendererRef.current?.zoomBy(1.22), []);
   const handleZoomOut = useCallback(() => rendererRef.current?.zoomBy(0.82), []);
@@ -162,6 +254,8 @@ export function GenealogyCanvas() {
         onCenterFocal={handleCenterFocal}
         onZoomIn={handleZoomIn}
         onZoomOut={handleZoomOut}
+        hasManualPositions={hasManualPositions}
+        onResetLayout={handleResetLayout}
       />
 
       {layout && layout.nodes.length > 0 && (

@@ -19,6 +19,8 @@ interface CanvasControlsProps {
   onCenterFocal: () => void;
   onZoomIn: () => void;
   onZoomOut: () => void;
+  hasManualPositions: boolean;
+  onResetLayout: () => void;
 }
 
 export function CanvasControls({
@@ -27,6 +29,8 @@ export function CanvasControls({
   onCenterFocal,
   onZoomIn,
   onZoomOut,
+  hasManualPositions,
+  onResetLayout,
 }: CanvasControlsProps) {
   const persons = useGenealogyStore((s) => s.graph?.persons ?? []);
   const treeMode = useUiStore((s) => s.treeMode);
@@ -243,6 +247,20 @@ export function CanvasControls({
           title="适应画布"
         >
           <Maximize2 className="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={onResetLayout}
+          disabled={!hasManualPositions}
+          title="一鍵歸位（回到預設樹狀排列）"
+          className={`flex items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium transition ${
+            hasManualPositions
+              ? "bg-[var(--accent-vermilion-soft)] text-[var(--accent-vermilion)] hover:brightness-95"
+              : "cursor-not-allowed text-[var(--ink-muted)] opacity-50"
+          }`}
+        >
+          <RotateCcw className="h-3.5 w-3.5" />
+          <span>一鍵歸位</span>
         </button>
 
         <div className="mx-1 h-4 w-px bg-[var(--border-subtle)]" />

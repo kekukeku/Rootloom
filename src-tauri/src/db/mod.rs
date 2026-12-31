@@ -203,23 +203,46 @@ pub fn build_person_fts_text(person: &Person) -> String {
         person.surname.clone(),
         person.given_name.clone(),
     ];
-    if let Some(ref v) = person.courtesy_name {
-        parts.push(v.clone());
+    if let Some(ref m) = person.middle_name {
+        if !m.is_empty() {
+            parts.push(m.clone());
+        }
     }
-    if let Some(ref v) = person.art_name {
-        parts.push(v.clone());
-    }
-    if let Some(ref v) = person.generation_char {
-        parts.push(v.clone());
-    }
-    if let Some(ref v) = person.branch_name {
-        parts.push(v.clone());
-    }
-    if let Some(ref v) = person.birth_place {
-        parts.push(v.clone());
-    }
-    if let Some(ref v) = person.burial_place {
-        parts.push(v.clone());
+    let texts: [&Option<String>; 27] = [
+        &person.courtesy_name,
+        &person.art_name,
+        &person.generation_char,
+        &person.branch_name,
+        &person.birth_place,
+        &person.burial_place,
+        &person.foreign_name1,
+        &person.foreign_name2,
+        &person.alias,
+        &person.current_residence,
+        &person.occupation,
+        &person.organization,
+        &person.job_title,
+        &person.highest_education,
+        &person.alma_mater,
+        &person.phone1,
+        &person.phone2,
+        &person.email1,
+        &person.email2,
+        &person.im_account1,
+        &person.im_account2,
+        &person.im_account3,
+        &person.social_url1,
+        &person.social_url2,
+        &person.blood_type,
+        &person.religion,
+        &person.notes,
+    ];
+    for v in texts.iter() {
+        if let Some(ref s) = v {
+            if !s.is_empty() {
+                parts.push(s.clone());
+            }
+        }
     }
     if let Some(ref d) = person.birth_date {
         if let Some(ref raw) = d.raw_text {
@@ -247,14 +270,7 @@ pub fn build_person_fts_text(person: &Person) -> String {
 pub fn build_fts_query(query: &str) -> String {
     let mut terms: Vec<String> = Vec::new();
     for raw in query.split_whitespace() {
-        let cleaned: String = raw
-            .chars()
-            .filter(|c| !matches!(c, '"' | '\'' | '*' | '(' | ')' | ':' | '^' | '-'))
-            .collect();
-        if cleaned.is_empty() {
-            continue;
-        }
-        let chars: Vec<char> = cleaned.chars().collect();
+        let chars: Vec<char> = raw.chars().collect();
         if chars.iter().any(|c| is_cjk(*c)) && chars.len() > 2 {
             // Match consecutive CJK bigrams so multi-char queries match precisely
             for i in 0..chars.len() - 1 {
@@ -263,13 +279,39 @@ pub fn build_fts_query(query: &str) -> String {
                 }
             }
             if terms.is_empty() {
-                terms.push(format!("\"{}\"", cleaned));
+                let cleaned = sanitize_fts_phrase(raw);
+                if !cleaned.is_empty() {
+                    terms.push(format!("\"{}\"", cleaned));
+                }
             }
-        } else if chars.iter().all(|c| is_cjk(*c)) {
+        } else if chars.iter().all(|c| is_cjk(*c)) && !chars.is_empty() {
+            let cleaned: String = chars.iter().collect();
             terms.push(format!("\"{}\"", cleaned));
         } else {
-            terms.push(format!("{}*", cleaned.to_lowercase()));
+            // Extract alphanumeric/underscore chunks so emails, phones and URLs
+            // become safe FTS5 quoted tokens (never raw punctuation syntax).
+            let mut chunk = String::new();
+            let mut chunks: Vec<String> = Vec::new();
+            for c in raw.chars() {
+                if c.is_alphanumeric() || c == '_' {
+                    chunk.push(c.to_lowercase().next().unwrap_or(c));
+                } else if !chunk.is_empty() {
+                    chunks.push(std::mem::take(&mut chunk));
+                }
+            }
+            if !chunk.is_empty() {
+                chunks.push(chunk);
+            }
+            for c in chunks {
+                terms.push(format!("\"{}\"*", c.replace('"', "\"\"")));
+            }
         }
     }
     terms.join(" AND ")
+}
+
+fn sanitize_fts_phrase(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, '"' | '\'' | '*' | '(' | ')' | ':' | '^' | '-'))
+        .collect()
 }

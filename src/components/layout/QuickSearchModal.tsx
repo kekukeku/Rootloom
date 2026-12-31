@@ -5,6 +5,7 @@ import type { SearchPersonResult } from "../../types/ipc";
 import { formatLifespan, fullName } from "../../lib/dateFormat";
 import { useGenealogyStore } from "../../store/useGenealogyStore";
 import { useUiStore } from "../../store/useUiStore";
+import { isBrowserMode } from "../../lib/ipc";
 
 export function QuickSearchModal() {
   const open = useUiStore((s) => s.searchOpen);
@@ -91,7 +92,11 @@ export function QuickSearchModal() {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="搜索姓名、字号、字辈、地点或传记关键词（FTS5 全文检索）"
+            placeholder={
+              isBrowserMode
+                ? "搜索姓名、别名、字号、字辈、房支、地点或传记关键词"
+                : "搜索姓名、字号、字辈、地点或传记关键词（FTS5 全文检索）"
+            }
             className="flex-1 bg-transparent text-sm text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
           />
           <button
